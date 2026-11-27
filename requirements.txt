@@ -1,0 +1,5 @@
+# Tested with Python 3.10 and the versions below
+numpy>=2.2,<3
+scipy>=1.15
+pandas>=2.3
+openpyxl>=3.1

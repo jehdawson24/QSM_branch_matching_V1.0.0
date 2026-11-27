@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# R
+.Rhistory
+Rplots.pdf
+
+# Machine-specific paths (copy local_paths_example.R to local_paths.R)
+wytham_model_scripts/local_paths.R
