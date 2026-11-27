@@ -1,643 +1,296 @@
 # Branch Matching Process (V5) — Detailed Technical Explanation
 
-**Version:** V5 (Unified Orders 1-3 Matching with Trajectory Validation)  
-**File:** `branch_matching_v5.py`
+**File:** `branch_matching_v5.py` (entry point `match_qsm_branches`, normally run through `run_matching_pipeline.py`)
 
 ---
 
 ## Overview
 
-The V5 branch matching system performs **three-phase adaptive matching** to track branches across two TreeQSM timepoints (T1 and T2). It identifies which branches from T1 correspond to branches in T2, accounting for growth, movement, and measurement uncertainty.
+The matcher compares two TreeQSM reconstructions of the same tree, T1 (earlier) and T2 (later), and decides which branches persist (matched), which are lost (in T1 only) and which are gained (in T2 only).
 
-The system is specifically tuned for **orders 1-3** (main limbs to sub-sub-limbs) and uses sophisticated cost and confidence calculations to rank potential matches, with progressive refinement through anchor-based rematching.
+It runs in three phases:
 
----
+1. **Phase 1, global assignment:** every allowed T1–T2 pair is scored once. One minimum-cost one-to-one assignment is then solved over the whole tree.
+2. **Phase 2, global anchors:** high-confidence Phase 1 matches become spatial anchors. All other T1 branches are re-matched with an extra anchor-triangulation cost term.
+3. **Phase 3, sibling anchors:** as Phase 2, but using anchors on the same parent branch where there are enough of them.
 
-## Phase 1: Unified Adapted Matching (Orders 1-3)
+A final order filter is then applied, and the lost and gained branches are listed.
 
-### Overview
-Branches from **both T1 and T2** are considered as both sources (branches to match) and candidates (potential matches). The matching is:
-- **Greedy and sequential**: Processes T1 branches lowest-first to prevent height ambiguity
-- **Bidirectional with reconciliation**: Forward (T1→T2) + reverse (T2→T1) with cross-checking
-- **Spatially constrained**: Only considers candidates within a cubic region around each T1 branch
+### Which branches take part
 
-### Key Constraint
-**At least one branch in a matched pair must be order ≤3.** This prevents the trunk (order 0) or high-order canopy branches from being included.
+- **Candidates:** every non-trunk branch of every order (`BOrd > 0`, branch 0 excluded) in both QSMs. TreeQSM does not always give the same branch the same order in two reconstructions, so **cross-order matches are allowed**. In `*_branch_matches.csv` they have Status `CROSS_ORDER`; same-order matches have `MATCHED`.
+- A branch is skipped if its height, azimuth or volume cannot be computed.
+- **Final filter:** a matched pair is kept only if at least one of the two branches is order ≤ 3.
+- **Lost:** T1 branches of order 1–3 left unmatched. **Gained:** T2 branches of order 1–3 left unmatched. Unmatched branches of order 4 and above are not reported.
 
-### Matching Algorithm
-
-```
-For each T1 branch (sorted lowest to highest):
-  1. Filter T2 candidates to cubic region (±7.5% tree height in X, Y, Z)
-  2. For each candidate in region:
-     - Compute cost (see Cost Function section)
-     - Compute confidence (see Confidence Scoring section)
-  3. Sort candidates by cost (ascending)
-  4. Accept first match that passes:
-     - confidence ≥ 0.7
-     - cost ≤ 3.25 (size-adaptive)
-  5. Lock T2 branch out of future consideration
-  6. If no acceptable match: T1 branch marked as LOST
-  
-Reverse pass (T2→T1):
-  - Run same algorithm in reverse
-  - Identify T2 branches that were never matched (GAINED)
-  - Reconcile bidirectional results for consistency
-```
+All thresholds below are the defaults: confidence 0.7 (`--confidence`), cost 3.25 (`--cost-threshold`) and search region ±7.5% (`--height-window`). They were chosen with the same-year noise check in `additional/same_year_noise_check/`.
 
 ---
 
-## Cost Function Calculation
+## Per-branch metrics
 
-The **total cost** is the weighted sum of individual metric costs. Lower cost = better match.
+`compute_candidate_branch_metrics` computes these once for each branch:
 
-### Cost Calculation Formula
-
-$$\text{Total Cost} = \sum_{i} w_i \times c_i$$
-
-where $w_i$ = weight of metric $i$, $c_i$ = normalized cost of metric $i$
-
-### Individual Metrics (In Order of Importance)
-
-#### 1. **Base Position Distance** (Weight: 3.0, **PRIMARY** discriminator)
-
-**Purpose:** Spatial proximity of branch insertion points.
-
-**Calculation:**
-```python
-raw_distance = ||pos_T1 - pos_T2||  # 3D Euclidean distance
-normalization_scale = max(0.3, 0.3 × mean_branch_length)  # metres; originally 0.05 × tree_height
-normalized_distance = min(raw_distance / normalization_scale, 2.0)
-cost = 3.0 × (normalized_distance)²  # QUADRATIC scaling
-confidence = max(0, 1 - (normalized_distance)²)
-```
-
-**Why normalization?**
-- The base point of a large branch moves more between reconstructions than a
-  twig's, so the tolerance scales with branch length (mean of the two branches
-  compared), with a 0.3 m floor for short branches.
-- Chosen from the same-year noise-check sweep, where it gave more correct and
-  fewer wrong matches than the original 5%-of-tree-height scale.
-- Quadratic scaling provides strong discrimination:
-  - Distance equal to the scale → cost of 3.0
-  - Distance of half the scale → cost of 0.75 (good match)
-
-**Example:** For two 4 m branches the scale is max(0.3, 1.2) = 1.2 m, so a 0.6 m
-base offset costs 3.0 × (0.5)² = 0.75. For two 0.5 m branches the scale is the
-0.3 m floor, so the same 0.6 m offset hits the cap: 3.0 × 2² = 12.
-
-#### 2. **Parent Base Distance** (Weight: 2.0 × order scale, **STRUCTURAL** consistency)
-
-**Purpose:** Penalize cross-limb mismatches by checking if parents are in the same location.
-
-**Order-Adaptive Scaling:**
-- **Order 1 branches** (parent = trunk): scale = 0.2 (minimal—already captured by base position)
-- **Order 2 branches** (parent = first-order limb): scale = 0.7 (strong constraint)
-- **Order 3+ branches** (parent = higher-order limb): scale = 1.0 (full weight, critical discriminator)
-
-**Calculation:**
-```python
-parent_base_dist = ||parent_base_T1 - parent_base_T2||  # 3D Euclidean
-norm_parent_dist = min(parent_base_dist / (0.1 × tree_height), 2.0)
-parent_base_cost = (2.0 × order_scale) × (norm_parent_dist)²
-confidence = max(0, 1 - (norm_parent_dist)²)
-```
-
-**Normalization:** Uses 10% of tree height (parent bases can vary more than branch insertion points).
-
-**Example:** If O2 branch's parent in T1 is 2m from parent in T2, with 20m tree height:
-- norm_parent_dist = min(2 / 2, 2.0) = 1.0
-- cost = (2.0 × 0.7) × 1.0² = 1.4 (moderate penalty for same-limb match)
-
-#### 3. **Fractional Attachment** (Weight: 1.5 × order scale × parent stability)
-
-**Purpose:** Robust to parent growth; captures relative position along parent branch.
-
-**Calculation:**
-```python
-frac_attachment = geodesic_distance / parent_length  # 0.0 = parent base, 1.0 = parent tip
-frac_diff = |frac1 - frac2|
-cost = (1.5 × order_scale × parent_stability) × min(2 × frac_diff, 2.0)
-confidence = max(0, 1 - 2 × frac_diff)
-```
-
-**Parent Stability Scale (REVERSE order scaling):**
-- **Parent = Trunk (O1):** stability = 1.0 (most stable—trunk grows minimally in radial position)
-- **Parent = O1 branch:** stability = 1.0
-- **Parent = O2 branch:** stability = 0.6 (moderate—O2 grows more)
-- **Parent = O3+ branch:** stability = 0.3 (least stable—canopy branches can grow substantially)
-
-**Geodesic Distance Computation:**
-Fractional attachment uses **cumulative cylinder lengths** along the parent branch (not raw 3D distance):
-1. Find the insertion cylinder of the branch on the parent
-2. Sum all cylinder lengths from parent base up to (but not including) the insertion point
-3. Divide by total parent length
-
-This is robust because it measures position along the branch axis, not absolute coordinates.
-
-**Example:** Branch inserts 60% along parent's length, but parent grows 50% between timepoints:
-- T1: frac = 0.60
-- T2: frac = 0.60 (same fractional position, despite parent growth)
-- frac_diff = 0 → cost = 0 (excellent match)
-
-#### 4. **Azimuth (Radial Angle)** (Weight: 1.2, **TRUNK-AWARE**)
-
-**Purpose:** Radial positioning around tree center (accounting for distance from axis).
-
-**Calculation (Law of Cosines):**
-```python
-angle_diff = min(|azimuth_T1 - azimuth_T2|, 360 - |azimuth_T1 - azimuth_T2|)
-angle_rad = angle_diff (in radians)
-
-# Radial distances from tree center
-r1 = radial_distance_T1
-r2 = radial_distance_T2
-
-if r1 > 0.001 and r2 > 0.001:
-    # Law of cosines: actual 3D distance between branch bases at different angles
-    cos_angle = cos(angle_rad)
-    actual_distance = sqrt(r1² + r2² - 2×r1×r2×cos_angle)
-    avg_radial = (r1 + r2) / 2
-    normalized_distance = actual_distance / avg_radial  # Scale by average radius
-    cost = 1.2 × min(normalized_distance, 1.0)
-else:
-    # Branches very close to trunk axis: use angle ratio only
-    angle_normalized = angle_diff / 180.0
-    cost = 1.2 × angle_normalized
-
-confidence = max(0, 1 - (angle_normalized × 10)²)
-```
-
-**Why Law of Cosines?**
-The same angular difference represents different 3D distances depending on how far branches are from the central trunk axis:
-- Two branches 5° apart at radius 1m → actual distance ≈ 0.087m (similar)
-- Two branches 5° apart at radius 0.2m → actual distance ≈ 0.017m (much closer)
-
-Using raw angle difference would overpenalize branches close to the axis.
-
-#### 5. **Diameter Similarity** (Weight: 1.0, **SOFT MORPHOLOGICAL** metric)
-
-**Purpose:** Morphological consistency; accounts for growth variation.
-
-**Calculation (Combined Morphological Score):**
-```python
-diameter_diff = |diam_T1 - diam_T2| / max(diam_T1, diam_T2)
-
-# Length differences (logarithmic scaling, capped at 10×)
-if len_T1 > 0 and len_T2 > 0:
-    length_ratio = max(len_T1, len_T2) / min(len_T1, len_T2)
-    length_ratio_bounded = min(length_ratio, 10.0)
-    length_norm_diff = min(log(length_ratio_bounded) / log(10), 1.0)
-else:
-    length_norm_diff = 0
-
-# Volume differences (logarithmic scaling, capped at 10×)
-if vol_T1 > 0 and vol_T2 > 0:
-    volume_ratio = max(vol_T1, vol_T2) / min(vol_T1, vol_T2)
-    volume_ratio_bounded = min(volume_ratio, 10.0)
-    volume_norm_diff = min(log(volume_ratio_bounded) / log(10), 1.0)
-else:
-    volume_norm_diff = 0
-
-# Average of available metrics (prevents any single metric from dominating)
-morpho_metrics = [diameter_diff]
-if len_T1 > 0 and len_T2 > 0:
-    morpho_metrics.append(length_norm_diff)
-if vol_T1 > 0 and vol_T2 > 0:
-    morpho_metrics.append(volume_norm_diff)
-
-avg_morpho_diff = mean(morpho_metrics)
-cost = 1.0 × min(avg_morpho_diff, 1.0)
-confidence = max(0, 1 - avg_morpho_diff)
-```
-
-**Why Logarithmic Scaling?**
-- Prevents extreme penalties for small branches that naturally vary
-- log(2×) = -log(0.5×), so growth and shrinkage are symmetric
-- Capping at 10× ratio prevents single outliers from rejecting otherwise good matches
-
-**Example:** T1 branch diameter = 0.05m, T2 diameter = 0.08m
-- diameter_diff = 0.03 / 0.08 = 0.375
-- Combined with length and volume → avg ≈ 0.35
-- cost = 1.0 × 0.35 = 0.35
-
-#### 6. **Spatial Containment** (Weight: 0.8, **GEOMETRIC** overlap)
-
-**Purpose:** Degree to which T2 branch geometry overlaps with T1 bounding box.
-
-**Calculation:**
-```python
-# Compute 3D bounding box of T1 branch cylinders
-bbox_min = min coordinate across T1 cylinders
-bbox_max = max coordinate across T1 cylinders
-bbox_range = bbox_max - bbox_min
-
-# Add 20% padding (allows for measurement variation)
-padding = bbox_range × 0.2
-bbox_min -= padding
-bbox_max += padding
-
-# Count T2 cylinders within padded box
-contained_count = sum(T2 cylinders inside bbox)
-total_t2_cyls = number of T2 cylinders
-
-spatial_containment = contained_count / total_t2_cyls  # 0 to 1
-cost = 0.8 × (1 - spatial_containment)
-confidence = spatial_containment
-```
-
-**Interpretation:**
-- spatial_containment = 1.0 → all T2 cylinders inside T1 bbox → cost = 0 (excellent)
-- spatial_containment = 0.5 → half T2 cylinders inside T1 bbox → cost = 0.4 (moderate)
-- spatial_containment = 0.0 → no T2 cylinders inside T1 bbox → cost = 0.8 (poor but not rejection)
-
-#### 7. **Height Rank** (Weight: 0.6, **RELATIVE POSITION** in tree)
-
-**Purpose:** Vertical stratification consistency (lower branches should remain lower).
-
-**Calculation:**
-```python
-# Rank branches within each order by height
-height_rank_T1 = percentile_rank(branch_height, all_T1_branches_of_same_order)  # 0 to 1
-height_rank_T2 = percentile_rank(branch_height, all_T2_branches_of_same_order)
-
-rank_diff = |rank_T1 - rank_T2|
-cost = 0.6 × rank_diff
-confidence = max(0, 1 - 2 × rank_diff)
-
-# Size adaptation: rank cost reduced by 20% for large branches (mean volume > 500 L)
-if avg_volume > 500 L:
-    cost *= 0.8
-```
-
-**Example:** If a branch is the 3rd-lowest among 10 first-order branches in T1:
-- height_rank_T1 = 2 / 9 ≈ 0.22
-- If T2 same branch is 4th-lowest: height_rank_T2 ≈ 0.33
-- rank_diff = 0.11 → cost = 0.066
-
-#### 8. **Length** (Weight: 0.1, **MINOR** morphological detail)
-
-**Purpose:** Secondary morphological check; weighted low because highly variable.
-
-**Calculation:**
-```python
-if len_T1 > 0 and len_T2 > 0:
-    length_diff = |len_T1 - len_T2| / min(len_T1, len_T2)
-    cost = 0.1 × min(length_diff, 2.0)
-    confidence = max(0, 1 - length_diff)
-else:
-    cost = 0
-```
-
----
-
-## Hard Rejection Thresholds
-
-Matches are **rejected outright** if any of these conditions are met (return cost = 99.0, confidence = 0.0):
-
-### 1. **Volume Boundary Check** (Only for small branches)
-```
-if volume_increase > 200 L AND original_volume < 200 L:
-    REJECT
-```
-- Applies only to branches smaller than 200 L (volumes are TreeQSM `BVol`, which is in litres)
-- Branches ≥200 L can grow by any amount (no hard limit)
-- Rationale: Small branches with a 200 L increase are biologically unrealistic (20× growth from 10 L)
-
-### 2. **Confidence Threshold**
-```
-if confidence < 0.50:
-    REJECT
-```
-
-### 3. **Cost Threshold** (Size-adaptive)
-```
-base_threshold = 3.0   # --cost-threshold
-threshold = get_size_adaptive_threshold(volume_T1, base_threshold)
-if cost > threshold:
-    REJECT
-```
-
-| T1 branch volume (L) | Cost threshold (base 3.0) |
+| Metric | Definition |
 |---|---|
-| < 10 | base − 1.0 = 2.0 |
-| 10–50 | base = 3.0 |
-| 50–200 | base + 1.0 = 4.0 |
-| 200–500 | base + 2.0 = 5.0 |
-| ≥ 500 | base + 5.0 = 8.0 |
+| `height_m` | z of the branch base (start of its first cylinder) minus the lowest cylinder start in the QSM |
+| `azimuth_deg` | circular mean direction of the start points of the first 5 cylinders, around the XY centroid of the trunk cylinders |
+| `radial_dist_m` | mean horizontal distance of those 5 start points from the same trunk centre |
+| `length_m` | sum of the branch's cylinder lengths |
+| `base_diameter_m` | 2 × radius of the first cylinder |
+| `volume_m3` | TreeQSM `BVol`, **in litres** despite the key name |
+| `fractional_attachment` | position along the parent (0 = parent base, 1 = parent tip); see below |
+| `parent_order_stability_scale` | 1.0 if the parent is the trunk or order 1, 0.6 if order 2, 0.3 if order 3+ (0.5 if there is no parent) |
+| `height_rank` | rank of `height_m` among branches **of the same order in the same QSM**, scaled to 0–1 (0.5 if the branch is the only one of its order) |
+| `tree_height_m` | z range of the whole QSM |
 
-Small branches therefore have a stricter threshold and large branches a more lenient one.
+**Fractional attachment.** The code finds the parent cylinder that the branch's first cylinder attaches to (`CPar`). If that cylinder is not on the parent branch, it uses the parent cylinder nearest the branch base instead. It sums the lengths of the parent cylinders from the parent base up to, but not including, that cylinder, then divides by the total parent length. Because the result is a fraction, it is unaffected by the parent growing between scans.
 
 ---
 
-## Soft Penalties (Applied but don't cause rejection)
+## Cost function
 
-### **Volume Loss Penalty** (Only for severe loss >80%)
+`compute_matching_cost(metric1, metric2, …)` returns a cost (lower = better) and a confidence (0–1). The total cost is the sum of the terms below.
+
+**Order scale.** The parent-context terms use an order scale based on the **higher** of the two branch orders: 0.2 for order 1, 0.7 for order 2, 1.0 for order 3+.
+
+**Missing values.** If a pairwise input (spatial containment, base distance, parent-base distance, fractional attachment) is missing or NaN, that term is left out of both the cost and the confidence.
+
+### 1. Base position distance (weight 3.0, the main spatial term)
+
 ```python
-if volume_T1 > 0:
-    volume_ratio = volume_T2 / volume_T1
-    
-    if volume_ratio < 0.2:  # >80% loss triggers penalty
-        volume_loss_penalty = (0.2 - volume_ratio) × 8.0
-        total_cost += volume_loss_penalty
-        confidence = max(0, confidence - (0.2 - volume_ratio) × 0.5)
+d = ||base_T1 - base_T2||                          # 3D, metres
+scale = max(0.3, 0.3 × mean_branch_length)         # mean of the two branches
+n = min(d / scale, 2.0)
+cost = 3.0 × n²
+confidence = max(0, 1 - n²)
 ```
 
-**Rationale:** Penalizes implausible volume loss but doesn't reject outright (accounts for measurement noise).
+The scale is set by `BASE_POSITION_SCALE_*` at the top of the file. A large branch's base point moves more between reconstructions than a twig's, so the tolerance grows with branch length, with a floor of 0.3 m. In the same-year sweep this gave more correct and fewer wrong matches than the original scale of 5% of tree height. To get the original behaviour back, set `FRAC = 0.05` and the other scale constants to 0.
 
----
+**Example.** For two 4 m branches the scale is 1.2 m, so a 0.6 m offset costs 3.0 × 0.5² = 0.75. For two 0.5 m branches the scale is the 0.3 m floor, so the same offset reaches the cap: 3.0 × 2² = 12.
 
-## Confidence Scoring
+### 2. Parent base distance (weight 0, off by default)
 
-**Confidence** (0.0 to 1.0) represents match reliability. It's computed as a **weighted average** of individual metric confidences:
-
-$$\text{Confidence} = \frac{\sum_i \text{confidence}_i \times w_i}{\sum_i w_i}$$
-
-### Confidence Weights (By Importance)
-- **Base position:** 0.6 (primary spatial signal)
-- **Azimuth:** 1.2 × weight of azimuth cost (directional consistency)
-- **Parent base distance:** parent_base_weight (structural context)
-- **Fractional attachment:** frac_attach_weight (relative parent position)
-- **Spatial containment:** 0.3 (geometric overlap)
-- **Diameter/Length/Volume:** 1.0 each (morphological consistency)
-- **Rank:** 0.6 (vertical stratification)
-
-Each individual metric confidence is computed independently (see metric sections above), then combined.
-
----
-
-## Phase 2: Global Anchor Rematching (High-Confidence Anchors)
-
-### Purpose
-Refine matches for uncertain branches using spatial anchors from Phase 1 high-confidence matches.
-
-### Algorithm
-```
-1. Identify Phase 1 matches with confidence ≥ 0.9 → "anchor" matches
-2. For each uncertain/unmatched T1 branch:
-   a. Find the 5 nearest anchor branches in T1 (by distance)
-   b. For each anchor, measure:
-      - Distance from T1 source to T1 anchor
-      - Distance from matched T2 location to T2 anchor
-   c. Compute "distance preservation score"
-      (how well are relative distances maintained T1→T2?)
-   d. Add anchor triangulation metric (weight 2.5) to cost function
-3. Re-rank candidates using Phase 1 metrics + anchor triangulation
-4. Apply same thresholds (confidence 0.50, size-adaptive cost threshold with base 3.0)
-```
-
-### Anchor Triangulation Cost
 ```python
-# For each anchor, compute distance difference
-T1_dist_to_anchor = ||T1_source - T1_anchor||
-T2_dist_to_anchor = ||T2_candidate - T2_matched_anchor||
-distance_diff = |T1_dist_to_anchor - T2_dist_to_anchor|
-
-# Average over all 5 anchors
-avg_distance_diff = mean(distance_diffs)
-anchor_triangulation_cost = avg_distance_diff / tree_height  # Normalize
-anchor_tri_metric_cost = 2.5 × min(anchor_triangulation_cost, 2.0)
+n = min(||parent_base_T1 - parent_base_T2|| / (0.1 × tree_height), 2.0)
+cost = PARENT_BASE_WEIGHT × order_scale × n²       # PARENT_BASE_WEIGHT = 0.0
 ```
 
-### Applicability
-- **Triggered if:** ≥ 4 high-confidence anchors exist (5 found, ≥4 acceptable)
-- **Skipped if:** Fewer than 4 anchors (insufficient spatial reference frame)
+This term was meant to catch matches across different limbs. The same-year diagnostics showed that TreeQSM often gives the same branch a different parent in two reconstructions, so the term mostly rejected true matches. With weight 0 it adds no cost and is left out of the confidence. It is still computed, so it can be switched back on (the original weight was 2.0).
 
----
+### 3. Fractional attachment (weight 1.5 × order scale × parent stability)
 
-## Phase 3: Parent-Constrained Sibling Anchor Rematching
-
-### Purpose
-For still-unmatched branches, use **sibling anchors** (same parent) instead of global anchors. This prevents cross-limb mismatches where a branch on limb A is incorrectly matched to the same relative position on limb B.
-
-### Algorithm
-```
-1. For each uncertain/unmatched T1 branch:
-   a. Identify all siblings (same parent in Phase 1 matches)
-   b. Count high-confidence sibling anchors
-   c. Adaptive minimum required:
-      - Order 3+ branches: min 2 siblings needed
-      - Order 2 branches: min 3 siblings needed
-      - Order 1 branches: min 4 siblings needed
-   d. If insufficient siblings:
-      → Fall back to Phase 2 global anchors
-   e. Otherwise:
-      → Use sibling anchors for triangulation (same method as Phase 2)
-2. Re-match with Phase 1 metrics + sibling-anchor triangulation
-```
-
-### Sibling Anchor Triangulation Cost
-Same calculation as Phase 2, but using sibling anchors only.
-
-**Sibling vs. Global Anchors:**
-- **Global anchors** (Phase 2): Consider entire tree structure
-- **Sibling anchors** (Phase 3): Consider only local limb structure
-  - Prevents confusion between similar structure on different limbs
-  - More robust when tree has multiple symmetric limbs
-
-**Example:**
-A tree with two main limbs (A, B). An O2 branch on limb A might have similar dimensions to an O2 branch on limb B. If global anchors are all on limb B, the algorithm might misalign the limb-A branch. Using sibling anchors constrains matching to limb A only.
-
----
-
-## Trajectory Validation
-
-### Purpose
-Filter matches that have divergent growth directions (branches shouldn't change direction dramatically between timepoints).
-
-### Calculation
 ```python
-# Compute growth direction from first 5 cylinders of branch base
-trajectory_T1 = mean_direction_vector(first 5 cylinders T1)
-trajectory_T2 = mean_direction_vector(first 5 cylinders T2)
-
-# Angle between trajectories
-dot_product = trajectory_T1 · trajectory_T2 (both normalized)
-angle_rad = arccos(abs(dot_product))  # abs() for direction symmetry
-angle_deg = angle_rad (converted to degrees)
+diff = |frac_T1 - frac_T2|
+cost = 1.5 × order_scale × min(2 × diff, 2.0) × mean(parent_stability_T1, parent_stability_T2)
+confidence = max(0, 1 - 2 × diff)                  # confidence weight 1.5 × order_scale
 ```
 
-### Rejection Threshold
-```
-if angle_deg > 90°:
-    REJECT match
-```
+### 4. Azimuth (weight 1.2)
 
-**Interpretation:**
-- angle = 0° → identical growth directions (excellent)
-- angle = 45° → perpendicular directions (acceptable; can reflect branch torsion)
-- angle = 90° → opposite directions (rejected—biologically implausible)
-
----
-
-## Cubic Region Filtering
-
-### Purpose
-Spatially constrain candidate search to prevent obviously wrong matches.
-
-### Calculation
 ```python
-cube_half_width = height_window_pct × tree_height
-# Default: height_window_pct = 0.075 (±7.5% of tree height)
-
-# For T1 branch base at (x1, y1, z1):
-# Accept T2 candidate at (x2, y2, z2) if:
-|x2 - x1| ≤ cube_half_width  AND
-|y2 - y1| ≤ cube_half_width  AND
-|z2 - z1| ≤ cube_half_width
-
-# Cube in 3D space (not sphere), centered on T1 branch base
+Δθ = smallest angle between azimuth_T1 and azimuth_T2 (degrees)
+if r1 > 0.001 and r2 > 0.001:
+    sep = sqrt(r1² + r2² - 2·r1·r2·cos Δθ)        # horizontal separation (law of cosines)
+    cost = 1.2 × min(sep / ((r1 + r2) / 2), 1.0)
+else:
+    cost = 1.2 × Δθ / 180
+confidence = max(0, 1 - (Δθ / 18)²)               # zero once Δθ ≥ 18°
 ```
 
-**Example:** Tree height = 20m, height_window_pct = 7.5%:
-- cube_half_width = 0.075 × 20 = 1.5m
-- T1 branch at (0, 0, 5): candidates must be in [−1.5, 1.5] × [−1.5, 1.5] × [3.5, 6.5]
+The separation is divided by the mean radial distance, which cancels the radius itself. When r1 = r2 the cost is 2·sin(Δθ/2), which depends only on the angle (5° gives about 0.087 whether the branches are 0.2 m or 1 m from the trunk). The radial distances affect the cost only when they differ between the two branches. The confidence depends on the angle alone.
+
+### 5. Morphology (weight 1.0)
+
+```python
+diam_diff = |d1 - d2| / max(d1, d2)
+len_diff  = min(log10(min(max(L1,L2)/min(L1,L2), 10)), 1)    # if both lengths > 0
+vol_diff  = min(log10(min(max(V1,V2)/min(V1,V2), 10)), 1)    # if both volumes > 0
+m = mean of the available diffs
+cost = 1.0 × min(m, 1.0)
+confidence = max(0, 1 - m)                         # one confidence entry, weight 1.0
+```
+
+The log ratios treat growth and shrinkage the same way and are capped at a 10× ratio. The term is skipped if either base diameter is 0.
+
+### 6. Spatial containment (weight 0.8)
+
+The T1 branch's cylinder start points define a bounding box, which is padded by 20% of its size on each axis. `s` is the fraction of the T2 branch's cylinder start points inside that box.
+
+`cost = 0.8 × (1 - s)`, `confidence = s` (confidence weight 0.3).
+
+### 7. Height rank (weight 0.6)
+
+`cost = 0.6 × |rank_T1 - rank_T2|`, multiplied by 0.8 when the mean volume of the two branches is over 500 L. `confidence = max(0, 1 - 2 × |Δrank|)`.
+
+### 8. Length (weight 0.1)
+
+`diff = |L1 - L2| / min(L1, L2)`, `cost = 0.1 × min(diff, 2)`, `confidence = max(0, 1 - diff)` (confidence weight 0.1).
+
+### 9. Anchor triangulation (Phases 2 and 3 only, weight 2.5)
+
+See [Phase 2](#phase-2-global-anchor-re-matching).
+
+### Volume rules
+
+- **Hard rejection (volume-gain limit).** A T1 branch **under 200 L** may not gain more than 200 L: if `V1 < 200` and `V2 − V1 > 200`, the pair gets cost 99 and confidence 0. T1 branches of **200 L or more may grow by any amount**. The same rule (`exceeds_volume_gain_limit`, limit `VOLUME_GAIN_LIMIT_L`) is applied as a pre-filter in all three phases.
+- **Volume-loss penalty.** If T2 keeps less than 20% of the T1 volume (r = V2/V1 < 0.2), the code adds (0.2 − r) × 8 to the cost and subtracts (0.2 − r) × 0.5 from the confidence. This penalty is soft: the pair is not rejected outright.
+
+### Confidence
+
+Confidence is the weighted mean of the per-term confidences:
+
+| Term | Confidence weight |
+|---|---|
+| Base position | 0.6 |
+| Azimuth | 1.2 |
+| Morphology (diameter, length and volume together) | 1.0 |
+| Height rank | 0.6 |
+| Fractional attachment | 1.5 × order scale |
+| Spatial containment | 0.3 |
+| Length | 0.1 |
+| Anchor triangulation (Phases 2/3) | 2.5 |
+| Parent base | 0 (off) |
+
+The volume-loss reduction described above is applied after the weighted mean.
+
+### Acceptance thresholds
+
+A pair is acceptable only if **cost ≤ cost threshold** and **confidence ≥ 0.7**.
+
+The cost threshold is 3.25 for T1 branches of 10 L or more, and **3.25 − 1 = 2.25 for T1 branches under 10 L** (`get_size_adaptive_threshold`). There are no other size bands.
 
 ---
 
-## Summary: Cost and Confidence Flowchart
+## Candidate search region
 
+`filter_candidates_by_cubic_region` keeps only the T2 branches whose base lies in a cube centred on the T1 branch base:
+
+```python
+half_width = 0.075 × max(tree_height_T1, tree_height_T2)   # --height-window
+|x2 - x1| ≤ half_width  and  |y2 - y1| ≤ half_width  and  |z2 - z1| ≤ half_width
 ```
-FOR EACH T1 BRANCH (lowest first):
-  │
-  ├─ Cubic region filter (spatial constraint)
-  │
-  ├─ FOR EACH CANDIDATE IN REGION:
-  │  │
-  │  ├─ Compute individual metrics:
-  │  │  - Base position distance
-  │  │  - Parent base distance (order-adaptive)
-  │  │  - Fractional attachment (order-adaptive, parent-stability-scaled)
-  │  │  - Azimuth (law of cosines, trunk-aware)
-  │  │  - Diameter/Length/Volume (logarithmic scaling)
-  │  │  - Spatial containment
-  │  │  - Height rank
-  │  │
-  │  ├─ Compute TOTAL COST = Σ(weight × normalized_cost)
-  │  │
-  │  ├─ Compute CONFIDENCE = weighted average of metric confidences
-  │  │
-  │  ├─ Apply hard rejections:
-  │  │  - Volume increase boundary (small branches)
-  │  │  - Confidence < 0.50
-  │  │  - Cost > 3.0
-  │  │
-  │  └─ Apply soft penalties:
-  │     - Volume loss penalty (>80% loss)
-  │
-  ├─ Sort candidates by cost (ascending)
-  │
-  └─ Accept first match that passes:
-     - Confidence ≥ 0.50
-     - Cost ≤ 3.0
-     - Pass trajectory validation (angle ≤ 90°)
-```
+
+If **no** T2 base falls inside the cube, every T2 branch is returned as a candidate. The cube therefore narrows the search but is not a hard limit; an isolated branch is still compared with everything. The same fallback applies if the cube cannot be computed.
+
+**Example.** If the taller tree is 20 m, the half-width is 1.5 m. A T1 branch based at (0, 0, 5) is compared with T2 branches based in [−1.5, 1.5] × [−1.5, 1.5] × [3.5, 6.5].
 
 ---
 
-## Example: Full Cost Calculation
+## Phase 1: global assignment
 
-**Scenario:** Matching O2 branch from T1 to T2 candidate
+`run_global_assignment`:
 
-**Given:**
-- T1: height_m=8.5, azimuth_deg=120°, radial_dist_m=1.2m, volume_m3=45.0, length_m=3.2m, base_diameter_m=0.15m, height_rank=0.35
-- T2: height_m=8.3, azimuth_deg=118°, radial_dist_m=1.1m, volume_m3=52.0, length_m=3.5m, base_diameter_m=0.16m, height_rank=0.38
-- Tree height = 20m
-- Spatial containment = 0.85
-- Base position distance = 0.08m
-- Parent base distance = 0.5m
+1. For each T1 branch, every T2 branch in its cubic region that passes the volume-gain limit is scored once with `compute_matching_cost`. Phase 1 has no anchor term.
+2. A pair is **allowed** if cost ≤ the size-adaptive threshold and confidence ≥ 0.7.
+3. A single **minimum-cost one-to-one bipartite assignment** is solved over all allowed pairs (`scipy.sparse.csgraph.min_weight_full_bipartite_matching`). Each T1 branch also has a "stay unmatched" option costing `max_cost_threshold`. The solver therefore maximises the total margin Σ(3.25 − cost) over the matched pairs: a pair is worth matching only if its cost is below 3.25, and a branch cannot take another branch's better partner just because it was processed first.
 
-**Step 1: Base Position**
-```
-normalized_dist = 0.08 / (0.05 × 20) = 0.08m
-cost = 3.0 × 0.08² = 0.019
-confidence = 1 - 0.08² = 0.994
-```
-
-**Step 2: Parent Base Distance (O2, scale=0.7)**
-```
-norm_parent_dist = 0.5 / (0.1 × 20) = 0.25
-cost = (2.0 × 0.7) × 0.25² = 0.088
-confidence = 1 - 0.25² = 0.938
-```
-
-**Step 3: Azimuth**
-```
-angle_diff = min(|120-118|, 360-2) = 2°
-angle_rad = 0.0349
-cos_angle = cos(0.0349) ≈ 0.9994
-discriminant = 1.2² + 1.1² - 2×1.2×1.1×0.9994 ≈ 0.0236
-actual_distance = sqrt(0.0236) ≈ 0.154
-avg_radial = (1.2+1.1)/2 = 1.15
-normalized_distance = 0.154/1.15 ≈ 0.134
-cost = 1.2 × 0.134 = 0.161
-confidence = 1 - (0.011 × 10)² ≈ 0.988
-```
-
-**Step 4: Diameter/Length/Volume**
-```
-diameter_diff = |0.15-0.16|/0.16 = 0.063
-length_ratio = 3.5/3.2 = 1.094 < 10, log_scaled = log(1.094)/log(10) ≈ 0.039
-volume_ratio = 52/45 = 1.156, log_scaled ≈ 0.063
-avg_morpho = (0.063 + 0.039 + 0.063)/3 ≈ 0.055
-cost = 1.0 × 0.055 = 0.055
-confidence = 1 - 0.055 = 0.945
-```
-
-**Step 5: Spatial Containment**
-```
-cost = 0.8 × (1 - 0.85) = 0.12
-confidence = 0.85
-```
-
-**Step 6: Height Rank**
-```
-rank_diff = |0.35 - 0.38| = 0.03
-cost = 0.6 × 0.03 = 0.018
-confidence = 1 - 2×0.03 = 0.94
-```
-
-**Step 7: Fractional Attachment** (assumed similar parents)
-```
-frac_diff = |0.64 - 0.65| = 0.01
-cost = (1.5 × 0.7 × 0.9) × 2×0.01 = 0.019
-confidence = 1 - 2×0.01 = 0.98
-```
-
-**TOTAL COST:**
-```
-0.019 + 0.088 + 0.161 + 0.055 + 0.12 + 0.018 + 0.019 = 0.480
-```
-
-**TOTAL CONFIDENCE (weighted average):**
-Weighted by: base(0.6), azimuth(1.2), parent(1.4), morpho(1.0), spatial(0.3), rank(0.6), frac(1.05)
-```
-Total weight = 6.15
-Confidence = (0.994×0.6 + 0.988×1.2 + 0.938×1.4 + 0.945×1.0 + 0.85×0.3 + 0.94×0.6 + 0.98×1.05) / 6.15
-         = 5.832 / 6.15
-         ≈ 0.949
-```
-
-**Decision:** Cost = 0.480 < 3.0 ✓, Confidence = 0.949 > 0.50 ✓ → **ACCEPT MATCH**
+No branch-by-branch greedy pass and no reverse (T2→T1) pass take place; both were removed in an earlier clean-up.
 
 ---
 
-## Key Design Principles
+## Phase 2: global anchor re-matching
 
-1. **Metric Independence:** Each cost metric is normalized and bounded, preventing one metric from dominating
-2. **Order-Aware Weighting:** Weights and scales adapt to branch order (O2/O3 are more structurally constrained than O1)
-3. **Quadratic Spatial Scaling:** Provides smooth discrimination around the "acceptable neighborhood"
-4. **Morphological Flexibility:** Logarithmic scaling for growth metrics prevents small branches from being rejected for biologically plausible growth
-5. **Parent-Context Awareness:** Uses fractional attachment (robust to parent growth) and parent base distance (catches cross-limb mismatches)
-6. **Multi-Phase Refinement:** Phases 2-3 progressively refine uncertain matches using anchor triangulation
-7. **Bidirectional Reconciliation:** Forward and reverse matching ensures consistent results
-8. **Trajectory Validation:** Rejects matches with implausible direction changes
+`run_phase2_global_anchors`:
+
+1. **Anchors** are Phase 1 matches with confidence ≥ 0.9. They are kept as they are.
+2. If fewer than **4** anchors have valid base coordinates, Phase 2 is skipped and the Phase 1 result passes straight to Phase 3.
+3. **Re-matched T1 branches** are all lower-confidence Phase 1 matches (confidence < 0.9) and all Phase 1 lost branches (unmatched, order 1–3). Each lower-confidence match is **released first**, so it survives only if it passes again here.
+4. **T2 pool:** the T2 side of the released matches plus the Phase 1 gained branches (unmatched, order 1–3). Each T2 branch can be taken once.
+5. The T1 branches are processed **one at a time, lowest base first** (greedy). For each one:
+   - The 5 anchors whose T1 bases are nearest to the branch's T1 base are selected.
+   - Every pool branch in the cubic region that passes the volume-gain limit is scored with `compute_matching_cost` plus the anchor term (weight 2.5).
+   - **Only the lowest-cost candidate is tested** against the thresholds (cost ≤ size-adaptive threshold, confidence ≥ 0.7). If it fails, the T1 branch is left unmatched, even if a higher-cost candidate would have passed.
+
+**Anchor triangulation cost**
+
+```python
+d1_k = ||base_T1 - anchor_T1_k||,  d2_k = ||base_T2_candidate - anchor_T2_k||   (k = the selected anchors)
+tri = mean(|d1_k - d2_k|) / mean(all d1_k and d2_k)      # normalised by mean anchor distance
+cost term = 2.5 × min(tri, 2.0)
+confidence = max(0, 1 - tri)                              # confidence weight 2.5
+```
+
+**Gained list passed on.** After Phase 2, the "gained" list handed to Phase 3 holds only unmatched **order-1** T2 branches. Unmatched order-2/3 T2 branches are therefore not offered again in Phase 3. This is kept as-is so results match the parameter sweep. The final lost and gained lists are recomputed for orders 1–3 at the end.
+
+---
+
+## Phase 3: sibling-anchor re-matching
+
+`run_phase3_parent_constrained_anchors` works as Phase 2, with these differences:
+
+- **Anchors** are matches in the Phase 2 result with confidence ≥ 0.9. These are the retained Phase 1 anchors plus any Phase 2 match that reached 0.9. Phase 3 is skipped only if there are **no** anchors; it has no minimum of 4.
+- **Re-matched T1 branches** are the Phase 2 matches with confidence < 0.9 (released first) plus the Phase 2 unmatched branches.
+- **T2 pool:** the T2 side of those released matches plus the gained list from Phase 2. If Phase 2 ran, that list holds order-1 branches only. If Phase 2 was skipped, it is the Phase 1 gained list (orders 1–3).
+- **Anchors for each branch:**
+  - **Sibling anchors** are anchors whose T1 branch has the same parent as this branch. If there are at least 2 (for a branch of order 3+), 3 (order 2) or 4 (order 1), **all** sibling anchors are used.
+  - Otherwise the code falls back to the 5 nearest anchors, as in Phase 2.
+- **Selection** is the same as Phase 2: greedy, lowest base first, testing only the lowest-cost candidate.
+
+Sibling anchors describe only the local limb. This helps where two limbs carry similar branches, because anchors on the other limb could otherwise pull the match across.
+
+---
+
+## Final step
+
+`match_qsm_branches` then:
+
+1. drops pairs in which both branches are order > 3
+2. recomputes lost (unmatched T1, order 1–3) and gained (unmatched T2, order 1–3) from the final matches, so they are complete even if Phase 2 or Phase 3 was skipped.
+
+`mark_gained_lost_branches.py` (called by the pipeline) then makes the `*_marked.mat` files:
+
+- every branch order is increased by 1
+- each listed lost or gained branch is set to order 0
+
+The marking applies **only to the listed branches, not to their descendants**. The PLY `color_value` is therefore 0 = lost/gained, 1 = trunk, 2 = first-order, 3 = second-order, and so on.
+
+---
+
+## Worked example: one pair's cost
+
+**Pair:** an order-2 T1 branch and an order-2 T2 candidate. Both parents are order-1 branches, so both have parent stability 1.0.
+
+| | T1 | T2 |
+|---|---|---|
+| Azimuth (°) | 120 | 118 |
+| Radial distance (m) | 1.2 | 1.1 |
+| Volume (L) | 45 | 52 |
+| Length (m) | 3.2 | 3.5 |
+| Base diameter (m) | 0.15 | 0.16 |
+| Height rank | 0.35 | 0.38 |
+| Fractional attachment | 0.64 | 0.65 |
+
+The base-position distance is 0.4 m and the spatial containment is 0.85. The order scale is 0.7 (order 2).
+
+| Term | Working | Cost | Confidence (weight) |
+|---|---|---|---|
+| Base position | scale = max(0.3, 0.3 × 3.35) = 1.005; n = 0.4 / 1.005 = 0.398; 3.0 × 0.158 | 0.475 | 1 − 0.158 = 0.842 (0.6) |
+| Parent base | weight 0 | 0 | not included |
+| Fractional attachment | 1.5 × 0.7 × min(2 × 0.01, 2) × 1.0 | 0.021 | 1 − 0.02 = 0.98 (1.05) |
+| Azimuth | Δθ = 2°; sep = √(1.44 + 1.21 − 2.64 cos 2°) = √0.0116 = 0.108; 0.108 / 1.15 = 0.094; × 1.2 | 0.112 | 1 − (2/18)² = 0.988 (1.2) |
+| Morphology | diam 0.01/0.16 = 0.0625; len log10(1.094) = 0.039; vol log10(1.156) = 0.063; mean 0.055 | 0.055 | 0.945 (1.0) |
+| Spatial containment | 0.8 × (1 − 0.85) | 0.120 | 0.85 (0.3) |
+| Height rank | 0.6 × 0.03 (mean volume < 500 L) | 0.018 | 1 − 0.06 = 0.94 (0.6) |
+| Length | diff = 0.3 / 3.2 = 0.094; 0.1 × 0.094 | 0.009 | 0.906 (0.1) |
+| **Total** | | **0.811** | |
+
+**Confidence**
+
+= (0.842×0.6 + 0.98×1.05 + 0.988×1.2 + 0.945×1.0 + 0.85×0.3 + 0.94×0.6 + 0.906×0.1) / (0.6 + 1.05 + 1.2 + 1.0 + 0.3 + 0.6 + 0.1)
+
+= 4.574 / 4.85
+
+≈ **0.943**
+
+No volume rule applies: V1 = 45 L, and the gain is only 7 L.
+
+**Decision.** The T1 volume is 45 L, which is at least 10 L, so the cost threshold is 3.25. Cost 0.811 ≤ 3.25 and confidence 0.943 ≥ 0.7, so the pair is **allowed** in Phase 1. Whether it is finally matched depends on the global assignment. With confidence ≥ 0.9 it would also become a Phase 2 anchor. (These numbers come from running `compute_matching_cost` with `return_components=True`.)
 
 ---
 
 ## References
 
 - TreeQSM v2.0 output format documentation
-- Branch order definitions: O0=trunk, O1=first-order limbs, O2/O3=sub-limbs
-- Law of cosines for azimuth: Accounts for radial distance in angular measurements
-
+- Branch order definitions: O0 = trunk, O1 = first-order limbs, O2/O3 = sub-limbs

@@ -28,12 +28,15 @@ Scores per configuration, pooled over all trees (A-side order 1-3 branches):
     wrong_1to1       one_to_one branches matched to a different branch
     unmatched_1to1   one_to_one branches left unmatched
     precision_1to1   correct / (correct + wrong)
-    *_vol            the same, weighted by branch volume
+    correct_1to1_vol, wrong_1to1_vol
+                     correct and wrong, weighted by branch volume (there is
+                     no volume-weighted unmatched or precision column)
     phantom          not_reconstructed branches (no geometry in B) matched
                      to something anyway (the analogue of a genuinely lost
                      branch being absorbed by a neighbour in a real T1-T2
-                     comparison)
-    all_matched      all A branches matched (count and volume)
+                     comparison); phantom_vol is the volume-weighted version
+    all_matched      all A branches matched; all_matched_vol by volume
+All scores are fractions (0-1) of the relevant branch set.
 
 The printed summary ranks configurations on correct (up) vs wrong (down):
 the Pareto front is every setting for which no other setting has both

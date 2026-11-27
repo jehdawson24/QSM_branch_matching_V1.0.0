@@ -2,17 +2,27 @@
 """
 Mark gained and lost branches in TreeQSM .mat files based on matching results.
 
-This script reads matching results from JSON files, then marks ALL lost/gained
-branches (regardless of order) for CloudCompare visualization:
-  - Increments all branch orders (BOrd) by 1 so original O1→2, O2→3, etc.
-  - Sets lost/gained branches to BOrd = 0 (distinguishes them in visualization)
-  - Cascades the marking to all descendant (child) branches
-  - Updates the BoC (Branch of Cylinder) column 1 to match the new orders
+This script reads matching results from JSON files, then marks every branch
+listed as lost (T1) or gained (T2) for CloudCompare visualization. The
+matcher only lists branches of orders 1-3, so only those can be marked.
+  - Increments all branch orders (BOrd) by 1, so trunk 0→1, O1→2, O2→3, etc.
+  - Sets the listed lost/gained branches to BOrd = 0
+  - Does NOT cascade to descendant (child) branches: only the listed branches
+    are set to 0 (intentional; children keep their incremented order, and
+    are themselves marked only if the matcher listed them)
+  - Applies the same changes to BoC (Branch of Cylinder) column 1, which is
+    what the PLY converter colours by
   - Preserves all original .mat file variables
 
+Resulting order / PLY colour value: 0 = lost or gained, 1 = trunk,
+2 = first-order, 3 = second-order, ...
+
 Usage:
-    python3 mark_gained_lost_branches.py <t1_mat_file> <t2_mat_file> 
-        [--fo-results <fo_json_file>] [--so-results <so_csv_base_path>]
+    python3 mark_gained_lost_branches.py <t1_mat_file> <t2_mat_file>
+        [--fo-results <results_json>] [--so-results <so_json_base_path>]
+
+--so-results is a legacy option for the old separate second-order matcher
+(V5 matches all orders in one run, so run_matching_pipeline.py does not use it).
 
 Example:
     # Mark branches from matching results
@@ -35,7 +45,9 @@ from qsm_loader import load_treeqsm, save_treeqsm
 
 def load_first_order_results(json_path):
     """
-    Load first-order matching results from JSON file.
+    Load matching results from a matcher JSON file (the *_fo_matching_results.json
+    written by run_matching_pipeline.py; despite the 'fo' name it lists lost and
+    gained branches of orders 1-3).
     
     Args:
         json_path: Path to matching results JSON file
@@ -111,7 +123,10 @@ def aggregate_results(fo_results=None, so_results=None):
 def get_all_descendants(branch_indices, BPar, num_branches):
     """
     Find all descendant branches of the given branch indices using BPar.
-    
+
+    Not used: marking deliberately does not cascade to descendants (see
+    mark_branches_in_mat). Kept in case cascading is wanted later.
+
     Walks the branch hierarchy to find every branch whose ancestor chain
     includes one of the specified branches.
     
@@ -214,7 +229,7 @@ def mark_branches_in_mat(mat_path, output_path, branch_order_updates):
 def mark_t1_branches(t1_mat_path, t1_output_path, lost_t1_indices):
     """
     Mark T1 branches as lost by incrementing all orders by 1, then setting
-    lost branches and their descendants to BOrd = 0.
+    the lost branches (only, not their descendants) to BOrd = 0.
     
     Args:
         t1_mat_path: Input T1 .mat file
@@ -238,7 +253,7 @@ def mark_t1_branches(t1_mat_path, t1_output_path, lost_t1_indices):
 def mark_t2_branches(t2_mat_path, t2_output_path, gained_t2_indices):
     """
     Mark T2 branches as gained by incrementing all orders by 1, then setting
-    gained branches and their descendants to BOrd = 0.
+    the gained branches (only, not their descendants) to BOrd = 0.
     
     Args:
         t2_mat_path: Input T2 .mat file
@@ -265,7 +280,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Mark branches from first-order matching only
+  # Mark branches from V5 matching results (the normal case)
   python3 mark_gained_lost_branches.py t1.mat t2.mat --fo-results results.json
   
   # Mark branches from second-order matching only
@@ -279,8 +294,10 @@ Examples:
     
     parser.add_argument('t1_file', help='Path to T1 .mat file')
     parser.add_argument('t2_file', help='Path to T2 .mat file')
-    parser.add_argument('--fo-results', '-f', help='Path to first-order matching results JSON file')
-    parser.add_argument('--so-results', '-s', help='Base path for second-order matching CSV files')
+    parser.add_argument('--fo-results', '-f', help='Path to the matching results JSON (*_fo_matching_results.json; lost/gained orders 1-3)')
+    parser.add_argument('--so-results', '-s',
+                        help='Legacy: base path of an old second-order matcher result; '
+                             'reads {base}_so_matching_results.json. Not needed for V5 results.')
     parser.add_argument('--output-t1', '-o1', help='Output path for T1 .mat file (default: add _marked suffix)')
     parser.add_argument('--output-t2', '-o2', help='Output path for T2 .mat file (default: add _marked suffix)')
     

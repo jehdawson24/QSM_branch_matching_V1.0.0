@@ -1,9 +1,19 @@
 #!/usr/bin/env python3
 """
-Combined QSM .mat → .cyl → .ply pipeline
+QSM .mat → .ply pipeline
 
-Converts TreeQSM v2.0 MATLAB output files (.mat) to cylinder format (.cyl),
-then generates PLY visualizations with branch metadata.
+Converts TreeQSM v2.0 MATLAB output files (.mat) to PLY cylinder meshes for
+CloudCompare. The command-line pipeline (run_pipeline) works in memory: it
+builds a 9-column cylinder table per .mat file (mat_to_cyl_data) and writes
+the .ply directly; no .cyl files are written. (mat_to_cyl and
+convert_all_mat_files can still write cyl_*.txt files, but the pipeline does
+not call them.)
+
+Each PLY vertex has a 'color_value' scalar field, by default BoC column 2
+(MATLAB numbering; the branch order of the cylinder):
+  - unmarked TreeQSM .mat files: 0 = trunk, 1 = first-order, 2 = second-order, ...
+  - *_marked.mat files from mark_gained_lost_branches.py / run_matching_pipeline.py:
+    0 = lost or gained branch, 1 = trunk, 2 = first-order, 3 = second-order, ...
 
 Author: Refactored from combined notebook
 """
@@ -20,8 +30,9 @@ import argparse
 # Configuration
 # ============================================================================
 
-# Column index for coloring (from .cyl file)
-# Options: 0=radius, 8=branch_order, 9=branch_cyl, 10=branch_belong, etc.
+# Column index for coloring. mat_to_cyl_data produces 9 columns, so valid
+# values are 0-8: 0=radius, 1=length, 2-4=start x/y/z, 5-7=axis x/y/z,
+# 8=branch order (BoC column 2). Any larger index gives color_value 0.
 COLOR_VARIABLE_INDEX = 8
 
 

@@ -212,7 +212,8 @@ def run_pipeline(t1_file, t2_file, confidence_threshold=None, max_cost_threshold
         t1_file: Path to T1 .mat file
         t2_file: Path to T2 .mat file
         confidence_threshold: Only accept matches with confidence >= this (0-1, default: from match_qsm_branches)
-        max_cost_threshold: Reject matches with cost >= this (default: from match_qsm_branches)
+        max_cost_threshold: Reject matches with cost > this; branches under 10 L
+            use this - 1 (default: from match_qsm_branches)
         height_window_pct: ±fraction of tree height for candidate filtering (default: from match_qsm_branches)
         output_dir: Output directory (default: same as T1 file)
         verbose: Print detailed output
@@ -299,12 +300,15 @@ def run_pipeline(t1_file, t2_file, confidence_threshold=None, max_cost_threshold
     fo_csv_base = out_dir / f"{base_name}_fo"
     
     save_matching_results(fo_result, str(fo_json_output))
+    # Note: save_matching_results_csv strips everything after the last '.' in
+    # the base path, and QSM stems contain dots (e.g. "AP-0.2-0.22-..."), so
+    # the CSV names are cut short (e.g. "..._AP-0.2-0.22-3-0.04-0_branch_matches.csv").
+    # The function prints the actual paths it writes. Readers find these files
+    # by their "_branch_matches.csv" / "_matching_summary.csv" endings.
     save_matching_results_csv(fo_result, str(fo_csv_base))
-    
+
     if verbose:
         print(f"\nJSON results: {fo_json_output}")
-        print(f"CSV summary: {fo_csv_base}_matching_summary.csv")
-        print(f"CSV branches: {fo_csv_base}_branch_matches.csv")
     
     # Step 3: Mark branches (V5 handles all orders — no separate SO step)
     if verbose:
@@ -368,9 +372,14 @@ def run_pipeline(t1_file, t2_file, confidence_threshold=None, max_cost_threshold
         print(f"  Gained branches (T2 only): {fo_result['num_gained']}")
         print(f"  Total T1 first-order branches: {len(fo_result['metrics_t1'])}")
         print(f"  Total T2 first-order branches: {len(fo_result['metrics_t2'])}")
-        
-        match_rate = (fo_result['num_matched'] / len(fo_result['metrics_t1']) * 100) if fo_result['metrics_t1'] else 0
-        print(f"  Match rate: {match_rate:.1f}%")
+
+        # Like-for-like match rate: matched T1 first-order branches divided by
+        # all T1 first-order branches. (num_matched covers every order, so it
+        # must not be divided by the first-order count.)
+        fo_t1 = {m['branch_idx'] for m in fo_result['metrics_t1']}
+        fo_matched = sum(1 for t1, _, _, _ in fo_result['matches'] if t1 in fo_t1)
+        match_rate = (fo_matched / len(fo_t1) * 100) if fo_t1 else 0
+        print(f"  First-order match rate (T1): {fo_matched}/{len(fo_t1)} = {match_rate:.1f}%")
         
         print(f"\nLost/Gained Summary:")
         print(f"  Total lost (T1): {len(lost_t1)}")
@@ -378,8 +387,8 @@ def run_pipeline(t1_file, t2_file, confidence_threshold=None, max_cost_threshold
         
         print(f"\nOutput files created:")
         print(f"  1. {fo_json_output} (matching JSON)")
-        print(f"  2. {fo_csv_base}_matching_summary.csv (summary)")
-        print(f"  3. {fo_csv_base}_branch_matches.csv (detailed)")
+        print(f"  2. *_matching_summary.csv in {out_dir} (summary; exact name printed above)")
+        print(f"  3. *_branch_matches.csv in {out_dir} (detailed; exact name printed above)")
         print(f"  4. {t1_marked_path} (T1 marked)")
         print(f"  5. {t2_marked_path} (T2 marked)")
         if ply_converted > 0:
@@ -550,7 +559,9 @@ Examples:
     parser.add_argument('--confidence', type=float, default=None,
                        help='Minimum confidence threshold (0-1, default: matcher default, 0.7)')
     parser.add_argument('--cost-threshold', type=float, default=None,
-                       help='Maximum acceptable match cost (default: matcher default, 3.25)')
+                       help='Maximum match cost: matches with cost > this are rejected; '
+                            'branches under 10 L use this - 1 (default: matcher default, '
+                            '3.25, i.e. 2.25 under 10 L)')
     parser.add_argument('--height-window', type=float, default=0.075,
                        help='Height window as fraction of tree height (default: 0.075 = ±7.5%%)')
     
@@ -621,7 +632,10 @@ if __name__ == '__main__':
 #
 # Output files for each pair:
 # 1. {stem}_fo_matching_results.json        - Matching JSON
-# 2. {stem}_fo_matching_summary.csv         - Summary statistics
-# 3. {stem}_fo_branch_matches.csv           - Detailed branch matches
+# 2. {short}_matching_summary.csv           - Summary statistics
+# 3. {short}_branch_matches.csv             - Detailed branch matches
+#    ({short} is the T1 stem cut at its last '.', because
+#    save_matching_results_csv strips what it takes to be an extension;
+#    e.g. "wytham_winter_1008_AP-0.2-0.22-3-0.04-0")
 # 4. {t1_stem}_marked.mat                   - T1 .mat with lost branches marked
 # 5. {t2_stem}_marked.mat                   - T2 .mat with gained branches marked

@@ -4,10 +4,28 @@ Analyze pruning accuracy by comparing pruned branches with matched lost branches
 
 This script:
 1. Reads pruning_details.csv files to get branch IDs that were pruned
+   (directly pruned branches and their descendants)
 2. Reads branch_matches.csv files to get branch IDs identified as lost
 3. Compares them for orders 1-3 only
-4. Calculates percentage identification rate
+4. Calculates percentage identification rate (pruned branches flagged LOST /
+   pruned branches); unpruned branches flagged LOST are not counted
 5. Generates a summary CSV with results per tree
+   (columns: tree_id, pruned_branches, identified_lost, identification_rate_percent)
+
+Required setup:
+- Run artificial_pruning_script.py on the QSMs.
+- Run the branch matching pipeline (run_matching_pipeline.py) with the
+  ORIGINAL QSM as T1 and its pruned copy (*_artificially_pruned.mat) as T2.
+  The pruned branch IDs are compared directly with T1_Branch_ID in
+  branch_matches.csv, so this only works when T1 is the unpruned version of
+  the same QSM (same branch indices).
+- Matching output folders are found by tree ID: wytham_<tree_id>* (for files
+  with no year in the name, run_matching_pipeline names them
+  wytham_<tree_id>_None_None).
+- The tree ID is taken from the third '_'-separated part of the pruning
+  details file name, so names like wytham_winter_945b_AP-... (ID followed by
+  '_') work; for names like wytham_winter_8433-0.2-... the script falls back
+  to a looser file-name search.
 
 Usage:
     python3 analyze_pruning_accuracy.py <pruning_dir> <matching_dir> [-o <output_file>]

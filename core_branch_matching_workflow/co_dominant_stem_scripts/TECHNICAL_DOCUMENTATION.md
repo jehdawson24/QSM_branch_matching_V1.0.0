@@ -1,114 +1,142 @@
-# Co-Dominant Stem Batch Processing - Technical Documentation
+# Co-Dominant Stem Adjustment - Technical Documentation
+
+## What the adjustment does
+
+TreeQSM labels one stem as the trunk (branch order 0). Where a tree has two
+co-dominant stems, the second one is labelled as a first-order branch, and
+everything on it is one order too high.
+
+The adjustment takes one first-order branch that you (or the classifier)
+choose and lowers the order of that branch **and all its descendants** by 1
+(`apply_order_change_using_BChi`, descendants found by traversing `BChi`).
+The chosen branch therefore becomes a **second order-0 stem**. The original
+trunk is left unchanged. The new orders are also written into the order
+column of `BoC` where one is present.
+
+Code:
+- `co_dominant_stem_adjustment_notebook.py` - all the logic
+- `batch_processor.py` - command-line entry point (see below)
 
 ## System Architecture
 
-The enhanced co-dominant stem adjustment system has three main components:
+### 1. Data Analysis Layer (`compute_candidates`, `filter_candidates`)
+For every first-order branch, `compute_candidates(qsm)` measures:
+- **Diameter proportion**: diameter of the branch's first cylinder divided by
+  the diameter of the trunk cylinder whose base height is closest
+- **Volume ratio**: branch volume (`BVol`) divided by total tree volume
+  (`TreeData[0]`)
+- **Height**: height of the branch's first cylinder above the lowest cylinder
 
-### 1. **Data Analysis Layer** (`compute_candidates`, `filter_candidates`)
-Extracts metrics from QSM files that are predictive of co-dominant stems:
-- **Diameter proportion**: ratio of first-order branch diameter to closest trunk cylinder diameter
-- **Volume ratio**: branch volume as a proportion of total tree volume
-- **Height metrics**: elevation of first-order branch relative to base
+`filter_candidates` then keeps a branch if **proportion ≥ 0.75 OR volume
+ratio ≥ 0.05**. These two values are fixed defaults of the function
+(`min_cylinder_ratio`, `min_volume_ratio`); they are not learned. Only
+branches that pass this pre-filter are ever shown or chosen.
 
-### 2. **Decision Layer** (Interactive, Manual, or Trained Classifier)
-Three modes for selecting which branches should become co-dominant:
+### 2. Decision Layer
+- **Interactive**: you see the filtered candidates and type one branch index,
+  or `no`/`n` to leave the tree unchanged.
+- **Trained classifier**: thresholds learned from labelled positive examples
+  (see below) choose the branch automatically.
 
-#### Mode A: Interactive Selection
-- User reviews candidates and chooses one (or none)
-- Highest precision, requires user time
-- Best for exploratory analysis or quality control
-
-#### Mode B: Training-Based Classification
-- Collect 10-20 labeled examples (positive/negative)
-- System learns decision thresholds
-- Can handle variation between QSM iterations
-- Best balance of efficiency and accuracy
-
-#### Mode C: Automated Classification
-- Apply pre-trained classifier
-- No user interaction needed
-- Fast processing for large datasets
-
-### 3. **Application Layer** (Batch processing)
-- **Single file**: Apply decision to one QSM
-- **Batch (10 iterations)**: Apply same decision to all iterations of one tree
-- **Folder batch**: Apply decisions to all trees in a folder
+### 3. Application Layer
+- **Single file** (`run_interactive`): one decision for one `.mat` file.
+- **Batch, one tree** (`run_batch_interactive`): you decide on the first file
+  of the tree; the other files of that tree are handled by fuzzy matching
+  (below).
+- **Auto batch** (`run_batch_auto`): the classifier decides independently for
+  every file.
+- **Dual timepoint** (`run_batch_dual_timepoint_interactive`): you decide on
+  the first T1 file; the decision is carried to the other T1 files and to all
+  T2 files by matching.
 
 ---
 
-## Mathematical Foundation
+## Outputs
 
-### Decision Thresholds
+Each adjusted QSM is saved **next to its original** as
+`<original name>_codominant_adjusted.mat` (via `qsm_loader.save_treeqsm`).
 
-The classifier learns two thresholds from training data:
+An adjusted file is written **only when an adjustment is made**. Nothing is
+written for a tree or file when:
+- no branch passes the pre-filter,
+- you decline (`no`), or
+- in batch or dual-timepoint mode, no branch in that file matches the
+  reference branch.
+
+For the rest of the pipeline you therefore need a folder that contains, for
+each QSM, the `_codominant_adjusted.mat` file where one exists **and the
+original file otherwise**. A folder of only the adjusted files would drop
+every tree that was not adjusted.
+
+---
+
+## Command line: `batch_processor.py`
+
+```bash
+python3 batch_processor.py interactive --folder /path/to/mats
+python3 batch_processor.py auto        --folder /path/to/mats [--training codominant_training_data.json]
+python3 batch_processor.py single      --file  /path/to/file.mat
+python3 batch_processor.py train       [--training codominant_training_data.json]
+python3 batch_processor.py dual        --folder-t1 /path/t1 --folder-t2 /path/t2
+```
+
+Running it with no arguments opens a numbered menu with the same five modes.
+
+- `interactive` and `dual` list the tree IDs found and ask you to choose one
+  (by ID or number) or `all`.
+- `auto` processes every tree in the folder.
+- `train` has no `--folder` option: it asks for the folder of `.mat` files
+  interactively, then builds the classifier from the training file and
+  prints its thresholds.
+- `--training` defaults to `codominant_training_data.json` in the current
+  directory.
+
+Tree IDs come from `qsm_loader.parse_filename`. Every `.mat` file in the
+folder with the same tree ID is treated as an iteration of that tree, so keep
+T1 and T2 QSMs in separate folders. Files already ending in
+`_codominant_adjusted` are ignored.
+
+---
+
+## Fuzzy matching between iterations
+
+TreeQSM reconstructions of the same tree differ, so the branch index chosen
+in the first file is not reused in the others. For each other file the
+candidates are recomputed and filtered, and `find_matching_branch` picks the
+candidate with the lowest score:
 
 ```
-min_proportion = 10th percentile of positive examples' diameter proportions
-min_vol_ratio = 10th percentile of positive examples' branch-to-tree volume ratios
+score = 3.0 × |Δdiameter|/diameter_ref + 2.0 × |Δheight| (m)
+      + 1.5 × |Δvolume|/volume_ref    + 1.0 × |Δproportion|/proportion_ref
 ```
 
-Using percentiles (vs. mean) provides conservative thresholds that match manual decisions.
+Candidates with any NaN metric are skipped. If no candidate is left, that
+file is skipped (`⚠ Could not find matching branch`) and gets no adjusted
+file. (The function's `tolerance_params` argument is not used in the score.)
 
-### Decision Rule
+In dual-timepoint mode the T2 files use `find_matching_branch_across_timepoint`
+instead: candidates whose first-cylinder height differs from the reference by
+more than 0.3 m are excluded, and the rest are scored as
 
-For each candidate in a QSM:
 ```
-IF proportion >= min_proportion AND vol_ratio >= min_vol_ratio:
-    SELECT candidate (use first match)
-ELSE:
-    SELECT candidate with highest proportion
-    (fallback: ensures no candidates are missed)
-```
-
-### Handling Iteration Variation
-
-TreeQSM reconstructs the same tree slightly differently in each iteration (different random seeds in pointcloud processing). Metrics vary ±10-20% between iterations.
-
-The learned thresholds account for this variation:
-```
-Observed variation: ±10-20% per metric
-Threshold buffer: 10th percentile (accounting for variation)
-Result: Consistent decision across iterations
+score = 5.0 × |Δheight|/height_ref + 2.0 × |Δvol_ratio|/vol_ratio_ref + 2.0 × |Δdiameter|/diameter_ref
 ```
 
 ---
 
-## API Reference
+## Trained classifier
 
-### Core Functions
+### Training data
+`train_classifier` asks for a folder, then for each file prints the filtered
+candidates and asks for:
+- a branch index → that candidate is recorded as a **positive** example
+  (the other candidates in the file are not recorded),
+- `neg` → **every** candidate in the file is recorded as a **negative**
+  example,
+- `none` → the file is skipped.
 
-#### `run_batch_interactive(tree_id, folder_path, num_iterations=10)`
-**Purpose**: Interactive batch processing
+Examples are appended to the training file:
 
-**Parameters**:
-- `tree_id` (str): Tree identifier (e.g., '5a', '06')
-- `folder_path` (str): Directory containing .mat files
-- `num_iterations` (int): Expected iterations per tree (default 10)
-
-**Returns**: None (saves modified .mat files)
-
-**User interaction**: Single prompt asking which branch to convert
-
-**Example**:
-```python
-run_batch_interactive('5a', '/path/to/qsms/', num_iterations=10)
-# User sees first iteration, selects branch 3
-# All 10 iterations are processed and saved
-```
-
----
-
-#### `train_classifier(training_data_file='codominant_training_data.json')`
-**Purpose**: Build decision classifier from labeled examples
-
-**Parameters**:
-- `training_data_file` (str): JSON file to store training data
-
-**Returns**: None (saves training data file)
-
-**User interaction**: High - shown each candidate, asks to label as positive/negative
-
-**Training data structure**:
 ```json
 {
   "positive_examples": [
@@ -124,229 +152,193 @@ run_batch_interactive('5a', '/path/to/qsms/', num_iterations=10)
 }
 ```
 
+### Thresholds
+`create_classifier_from_training` uses **only the positive examples**:
+
+```
+min_proportion = 10th percentile of positive examples' proportions        (0.7 if none)
+min_vol_ratio  = 10th percentile of positive examples' volume ratios      (0.04 if none)
+```
+
+Negative examples are stored in the file but **are not used** by the current
+classifier, so adding them does not change its decisions.
+
+### Decision rule
+For the filtered candidates of one file:
+```
+IF any candidate has proportion >= min_proportion AND vol_ratio >= min_vol_ratio:
+    SELECT the first such candidate
+ELSE:
+    SELECT the candidate with the highest proportion
+```
+Because of the fallback, the classifier adjusts **every** file that has at
+least one candidate after the pre-filter; it only returns `None` when there
+are no candidates. In auto mode each file is decided independently (no
+matching to a reference branch).
+
 ---
+
+## API Reference
+
+All functions are in `co_dominant_stem_adjustment_notebook.py`. Branch
+indices are 0-based (as returned by `qsm_loader.load_treeqsm`).
+
+#### `run_interactive(path)`
+Single file: prints all first-order branches and the filtered candidates,
+asks for a branch index, saves `<path>_codominant_adjusted.mat` if one is
+chosen. Also runs `validate_BPar_BChi` and warns if they disagree.
+
+#### `process_folder(folder_path, recursive=False, skip_pattern='_codominant_adjusted.mat')`
+Calls `run_interactive` for every `.mat` file in the folder (one prompt per
+file).
+
+#### `run_batch_interactive(tree_id, folder_path)`
+One prompt for the first file (sorted by name) of `tree_id`; other files of
+that tree are fuzzy-matched as described above.
+
+```python
+run_batch_interactive('5a', '/path/to/qsms/')
+```
+
+#### `run_batch_auto(tree_id, folder_path, decision_function)`
+Applies `decision_function(filtered_candidates) -> branch_index or None` to
+every file of `tree_id`, with no prompts.
+
+```python
+classifier = create_classifier_from_training('codominant_training_data.json')
+run_batch_auto('5a', '/path/to/qsms/', classifier)
+```
+
+#### `run_batch_dual_timepoint_interactive(tree_id, folder_path_t1, folder_path_t2)`
+One prompt for the first T1 file; other T1 files fuzzy-matched with
+`find_matching_branch`, T2 files with `find_matching_branch_across_timepoint`.
+
+#### `train_classifier(training_data_file='codominant_training_data.json')`
+Interactive collection of labelled examples (see above). Returns None.
 
 #### `create_classifier_from_training(training_data_file='codominant_training_data.json')`
-**Purpose**: Create decision function from training data
+Returns `classifier(filtered_candidates) -> branch_index or None` and prints
+the learned thresholds. Raises if the file is missing or has no positive
+examples.
 
-**Parameters**:
-- `training_data_file` (str): Path to training data JSON
-
-**Returns**: `classifier(filtered_candidates) -> branch_index or None`
-
-**Classifier function signature**:
-```python
-def classifier(filtered_candidates: List[Dict]) -> Optional[int]:
-    """
-    Args:
-        filtered_candidates: List of candidate dicts with 'branch_index', 'proportion', 'branch_volume_ratio'
-    
-    Returns:
-        Selected branch index (0-based), or None if no selection
-    """
-```
-
-**Example**:
-```python
-classifier = create_classifier_from_training('training.json')
-selected_idx = classifier(filtered_candidates)
-```
-
----
-
-#### `run_batch_auto(tree_id, folder_path, decision_function, num_iterations=10)`
-**Purpose**: Automated batch processing using trained classifier
-
-**Parameters**:
-- `tree_id` (str): Tree identifier
-- `folder_path` (str): Directory containing .mat files
-- `decision_function` (callable): Classifier function from `create_classifier_from_training()`
-- `num_iterations` (int): Expected iterations per tree
-
-**Returns**: None (saves modified .mat files)
-
-**User interaction**: None - fully automated
-
-**Example**:
-```python
-classifier = create_classifier_from_training('training.json')
-run_batch_auto('5a', '/path/to/qsms/', classifier, num_iterations=10)
-```
-
----
-
-### Utility Functions
-
-#### `compute_candidates(mat, mapping) -> List[Dict]`
-Extracts first-order branch metrics.
-
-**Metrics returned per candidate**:
-- `branch_index`: 0-based branch index
-- `first_cyl_index`: 0-based cylinder index
-- `height_first_cyl_m`: Height above base (meters)
-- `height_trunk_cyl_m`: Closest trunk cylinder height (meters)
-- `diam_first_m`: First-order branch diameter (meters)
-- `diam_trunk_m`: Closest trunk cylinder diameter (meters)
-- `proportion`: diam_first / diam_trunk
-- `branch_volume_m3`: Branch total volume
-- `branch_volume_ratio`: branch_volume / total_tree_volume
-- `total_tree_volume_m3`: Total tree volume
-- `total_trunk_volume_m3`: Trunk volume
-
----
+#### `compute_candidates(qsm) -> List[Dict]`
+`qsm` is a dict from `qsm_loader.load_treeqsm`. Keys of each candidate:
+- `branch_index`, `first_cyl_index`, `trunk_cyl_index`: 0-based indices
+- `height_first_cyl_m`, `height_trunk_cyl_m`: heights above the lowest
+  cylinder (m)
+- `diam_first_m`, `diam_trunk_m`: diameters (m)
+- `proportion`: `diam_first_m / diam_trunk_m`
+- `branch_volume_m3`, `total_tree_volume_m3`, `total_trunk_volume_m3`:
+  volumes from `BVol` and `TreeData`, **in litres** despite the key names
+- `branch_volume_ratio`: `branch_volume_m3 / total_tree_volume_m3`
 
 #### `filter_candidates(candidates, min_cylinder_ratio=0.75, min_volume_ratio=0.05) -> List[Dict]`
-Filters candidates by heuristic thresholds.
+Keeps candidates with proportion ≥ `min_cylinder_ratio` **or** volume ratio
+≥ `min_volume_ratio`.
 
-**Parameters**:
-- `min_cylinder_ratio`: Minimum proportion (diameter)
-- `min_volume_ratio`: Minimum branch-to-tree ratio
-
-**Returns**: Filtered list of candidates
-
----
-
-## File Format & Naming
-
-### Input Files
-```
-tree_{ID}_{params}-{iteration}.mat
-Example: 2022_wytham_winter_5a-0.2-0.22-4-0.06-0.066-3-5-1-0.mat
-         ↑ Year   ↑ Species/site  ↑ Tree ID  ↑ QSM Parameters  ↑ Iteration
-```
-
-### Output Files
-```
-tree_{ID}_{params}-{iteration}_codominant_adjusted.mat
-Example: 2022_wytham_winter_5a-0.2-0.22-4-0.06-0.066-3-5-1-0_codominant_adjusted.mat
-```
-
-### Training Data File
-```
-codominant_training_data.json
-Standard JSON format with "positive_examples" and "negative_examples" arrays
-```
+#### `apply_order_change_using_BChi(qsm, selected_branch_index)`
+Returns a copy of `qsm` with the selected branch and all its descendants
+lowered by one order (never below 0).
 
 ---
 
-## Decision Metrics Explained
+## File naming
 
-### Proportion (Diameter Ratio)
+### Input files
+Tree IDs and iteration numbers are read by `qsm_loader.parse_filename`, so a
+file name must contain `wytham_winter_` followed by the tree ID. For example:
+
 ```
-proportion = diameter_first_order_branch / diameter_trunk_at_height
-
-Interpretation:
-  < 0.5   : Branch is much thinner than trunk (unlikely co-dominant)
-  0.5-0.7 : Branch is noticeably thinner (probably not co-dominant)
-  0.7-0.9 : Branch is similar in size (candidate for co-dominant)
-  > 0.9   : Branch nearly equals trunk (strong co-dominant candidate)
-
-Typical threshold: 0.75 (10th percentile from positive examples)
+2022_wytham_winter_5a-0.2-0.22-4-0.06-0.066-3-5-1-0.mat
+wytham_winter_1008_AP-0.2-0.22-3-0.04-0.044-2-5-1-0.mat
 ```
 
-### Branch-to-Tree Volume Ratio
+Files whose tree ID cannot be parsed are ignored. The full list of supported
+patterns is in the `parse_filename` docstring in `qsm_loader.py`.
+
+### Output files
 ```
-volume_ratio = branch_volume / total_tree_volume
-
-Interpretation:
-  < 0.02  : Branch is <2% of tree (minor branch)
-  0.02-0.05: Branch is 2-5% of tree (secondary branch)
-  0.05-0.10: Branch is 5-10% of tree (significant branch, possible co-dominant)
-  > 0.10  : Branch is >10% of tree (major branch, likely co-dominant)
-
-Typical threshold: 0.04-0.05 (10th percentile from positive examples)
+2022_wytham_winter_5a-0.2-0.22-4-0.06-0.066-3-5-1-0_codominant_adjusted.mat
 ```
 
-### Height Positioning
-```
-height_first_cyl = z_coordinate_of_first_branch - z_coordinate_base
-
-Interpretation:
-  Low (< 2m)    : Branch originates low on trunk
-  High (> 5m)   : Branch originates high on trunk
-  
-Note: Not used in decision rule, but informative about tree form
-```
+### Training data file
+`codominant_training_data.json` with `positive_examples` and
+`negative_examples` arrays.
 
 ---
 
-## Workflow Recommendations
+## Interpreting the metrics
 
-### Small Dataset (1-30 trees)
-1. Use **Interactive Batch Mode** exclusively
-2. Takes 2-5 minutes per tree (1 second per iteration × 10)
-3. Total time: 30-150 minutes for 30 trees
-4. Highest transparency and control
+### Proportion (diameter ratio)
+```
+proportion = diameter of the branch's first cylinder / diameter of the nearest-height trunk cylinder
+```
+Values near 1 mean the branch is as thick as the trunk at that height. The
+pre-filter keeps branches with proportion ≥ 0.75 (unless the volume ratio
+already qualifies them).
 
-### Medium Dataset (30-100 trees)
-1. **Train on subset**: Use 15-20 representative trees in Training Mode (30-60 min)
-2. **Auto-process remaining**: Use Automated Batch on 80-85 trees (40-60 minutes)
-3. **QC check**: Spot-check 10 trees to verify (10-15 min)
-4. Total time: 90-130 minutes (vs. 150-300 for interactive)
+### Branch-to-tree volume ratio
+```
+volume_ratio = branch volume / total tree volume
+```
+The pre-filter keeps branches with ratio ≥ 0.05 (unless the proportion
+already qualifies them).
 
-### Large Dataset (100+ trees)
-1. **Robust training**: Collect 30-50 diverse examples (60-90 min)
-2. **Auto-process all**: Automated batch on all trees (30-50 min)
-3. **Automated QC**: Compare metrics before/after (10-20 min)
-4. Time saved: 10-20x compared to interactive for all trees
+### Height
+Height of the branch's first cylinder above the lowest cylinder. It is not
+used by the classifier, but it is used in fuzzy matching between iterations
+and timepoints.
 
 ---
 
 ## Quality Assurance
 
-### Validation Checks
 ```python
 # 1. Inspect training data
 import json
 with open('codominant_training_data.json') as f:
     data = json.load(f)
 print(f"Positive examples: {len(data['positive_examples'])}")
-print(f"Negative examples: {len(data['negative_examples'])}")
+print(f"Negative examples: {len(data['negative_examples'])}")  # stored, not used by the classifier
 
 # 2. Review learned thresholds (printed by create_classifier_from_training)
-classifier = create_classifier_from_training()  # Shows learned thresholds
+classifier = create_classifier_from_training()
 
-# 3. Spot-check automated decisions
-# Compare _codominant_adjusted.mat files with originals
+# 3. Spot-check automated decisions:
+#    compare _codominant_adjusted.mat files with the originals
 ```
 
-### Common Issues & Solutions
+### Common Issues
 
-| Issue | Likely Cause | Solution |
-|-------|-------------|----------|
-| Classifier too aggressive | Training data has high positive ratio | Add more negative examples |
-| Classifier too conservative | Training data has low positive ratio | Add more positive examples |
-| Wrong branch selected in auto mode | Poor training data quality | Retrain with clearer examples |
-| Same branch selected across different trees | Robust thresholds | This is actually good! |
-| No candidates found in some iterations | QSM variation too large | Increase filter thresholds |
+| Issue | Cause | What to do |
+|-------|-------|------------|
+| Classifier adjusts trees that should be left alone | The fallback always picks a branch when any candidate passes the pre-filter | Use interactive mode for those trees, or write a custom decision function that can return `None` |
+| Wrong branch selected in auto mode | Thresholds learned from unrepresentative positives | Add or correct positive examples; negatives have no effect |
+| Some iterations get no adjusted file | No candidate passed the pre-filter, or no fuzzy match | Expected; use the original file for those iterations |
 
 ---
 
 ## Advanced Customization
 
-### Custom Decision Function
+### Custom decision function
 ```python
 def my_custom_classifier(filtered_candidates):
-    """
-    Custom decision logic based on domain knowledge.
-    """
-    # Example: Prefer highest proportion, ignore volume ratio
+    """Prefer highest proportion, ignore volume ratio; decline below 0.8."""
     if filtered_candidates:
         best = max(filtered_candidates, key=lambda c: c['proportion'])
         if best['proportion'] > 0.8:
             return best['branch_index']
     return None
 
-# Use in automated batch
-run_batch_auto('5a', folder_path, my_custom_classifier, num_iterations=10)
+run_batch_auto('5a', folder_path, my_custom_classifier)
 ```
 
-### Adjusting Thresholds
+### Fixed thresholds
 ```python
 def create_classifier_with_custom_thresholds(min_proportion=0.80, min_vol_ratio=0.05):
     def classifier(filtered_candidates):
-        matches = [c for c in filtered_candidates 
-                   if c['proportion'] >= min_proportion 
+        matches = [c for c in filtered_candidates
+                   if c['proportion'] >= min_proportion
                    and c['branch_volume_ratio'] >= min_vol_ratio]
         if matches:
             return matches[0]['branch_index']
@@ -356,45 +348,23 @@ def create_classifier_with_custom_thresholds(min_proportion=0.80, min_vol_ratio=
         return None
     return classifier
 
-# Use fixed thresholds (not learned from data)
 classifier = create_classifier_with_custom_thresholds(0.80, 0.06)
 run_batch_auto('5a', folder_path, classifier)
 ```
 
 ---
 
-## Performance Characteristics
-
-### Processing Time
-- Single QSM file: 2-5 seconds
-- Batch of 10 iterations: 20-50 seconds
-- Training with 30 files: 15-20 minutes (mostly user interaction time)
-- Automated batch processing: <1 second per tree
-
-### Memory Usage
-- Single QSM in memory: ~200-500 MB
-- Batch processing: Same as single (loads one file at a time)
-- Training data: <1 MB (JSON)
-
-### Computational Complexity
-- Candidate detection: O(n_branches)
-- Decision making: O(n_candidates) ≈ O(1) in practice (usually 1-3 candidates)
-- File I/O: Dominated by scipy.io.savemat() compression
-
----
-
 ## References
 
-### Key TreeQSM Papers
-- Raumonen et al. (2013): TreeQSM - quantitative structure modeling
-- https://www.metla.fi/inf/rtkip/QSMS/TreeQSM/
+### TreeQSM
+- Raumonen et al. (2013): TreeQSM - quantitative structure modelling
 
 ### Variable Mapping (TreeQSM v2.0)
 - BOrd: Branch order array
 - BoC: Branch of cylinder (cylinder-level)
 - BPar: Branch parent
 - BChi: Branch children
-- BVol: Branch volume
+- BVol: Branch volume (litres)
 - Sta: Start points of cylinders
 - Rad: Radii of cylinders
-
+- TreeData: tree-level summary; [0] total volume, [1] trunk volume (litres)

@@ -19,13 +19,20 @@ Examples:
     # Separate T1 and T2 directories:
     python3 run_batch_matching.py /path/to/t1_qsms /path/to/t2_qsms -o /path/to/output
     
-    # With filtering:
-    python3 run_batch_matching.py /path/to/qsms --year-t1 2016 --year-t2 2022
+    # Only some trees:
     python3 run_batch_matching.py /path/to/qsms --trees 5a 06 102
+
+Years: T1 files are selected by --year-t1 and T2 files by --year-t2, using
+the year parse_filename() reads from each filename. The 2016 filenames
+contain no year, so leave --year-t1 unset (None = files with no year).
+Passing --year-t1 2016 finds no T1 files.
+
+In two-directory mode, tree IDs are discovered from the T1 directory.
 
 Output structure:
     OUTPUT_DIR/
-    ├── best_matches_master/       (all best-match .mat files)
+    ├── best_matches_master/       (all best-match *_trunk_matched.mat files, compressed;
+    │                               the only copy)
     ├── tree_5a/                   (per-tree folder)
     │   └── metadata.txt           (which QSMs were selected, agreement height)
     └── tree_06/
@@ -85,23 +92,12 @@ def build_parser():
                              'If one dir: contains all trees for both timepoints. '
                              'If two dirs: first is T1, second is T2.')
     parser.add_argument('--year-t1', default=None,
-                        help='Year prefix for T1 (default: auto-detect or None)')
+                        help='Year in the T1 filenames (default: None = files with no '
+                             'year in the name, i.e. the 2016 files; no auto-detection)')
     parser.add_argument('--year-t2', default='2022',
-                        help='Year prefix for T2 (default: 2022)')
+                        help='Year in the T2 filenames (default: 2022)')
     parser.add_argument('-o', '--output-dir', default=None,
-                        help='Output directory (default: <qsm_dir>/match_results)')
-    parser.add_argument('--traj-thresh', type=float, default=25.0,
-                        help='Trajectory threshold in degrees; max angle between '
-                             'trunk growth directions (default: 25.0)')
-    parser.add_argument('--n-consecutive', type=int, default=3,
-                        help='Consecutive trajectory mismatches to confirm divergence (default: 3)')
-    parser.add_argument('--cumul-thresh', type=float, default=25.0,
-                        help='Cumulative trajectory threshold in degrees; '
-                             'total accumulated angle change to detect gradual divergences '
-                             '(default: 25.0)')
-    parser.add_argument('--noise-tol', type=int, default=2,
-                        help='Noise tolerance: number of isolated trajectory failures to allow '
-                             'before requiring consecutive failures (default: 2; set to 0 for strict mode)')
+                        help='Output directory (default: <first qsm_dir>/match_results)')
     parser.add_argument('--trees', nargs='+', default=None,
                         help='Specific tree IDs to process (default: auto-discover all)')
     parser.add_argument('--skip-done', action='store_true',
@@ -150,7 +146,7 @@ def main():
         sys.exit(1)
 
     print("="*70)
-    print("BATCH TRUNK MATCHING  (trajectory direction method)")
+    print("BATCH TRUNK MATCHING  (same-height comparison)")
     print("="*70)
     if mode == "single_dir":
         print(f"QSM directory:        {qsm_dir}")
@@ -160,11 +156,7 @@ def main():
     print(f"Output directory:     {output_dir}")
     print(f"Year T1:              {args.year_t1!r}")
     print(f"Year T2:              {args.year_t2!r}")
-    print(f"Trajectory threshold: {args.traj_thresh}°")
-    print(f"Cumulative threshold: {args.cumul_thresh}°")
-    print(f"N consecutive:        {args.n_consecutive}")
-    print(f"Noise tolerance:      {args.noise_tol}")
-    print(f"Skip completed:       {args.skip_done}")
+    print(f"Skip completed:     {args.skip_done}")
     print(f"Processing {len(tree_ids)} tree(s):")
     for tid in tree_ids:
         print(f"  - {tid}")
@@ -216,10 +208,6 @@ def main():
                 year_t1=args.year_t1,
                 year_t2=args.year_t2,
                 output_dir=output_dir,
-                trajectory_threshold_deg=args.traj_thresh,
-                n_consecutive=args.n_consecutive,
-                cumulative_threshold_deg=args.cumul_thresh,
-                noise_tolerance=args.noise_tol,
             )
             results[tree_id] = result
             successful += 1

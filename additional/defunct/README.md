@@ -1,4 +1,14 @@
-# First-Order Branch Matching System
+# First-Order Branch Matching System (superseded)
+
+> **Not current.** Everything in `additional/defunct/` is superseded and kept
+> for reference only. It is not used by the current pipeline and may not run
+> against the current file formats. The current branch matching code is in
+> `core_branch_matching_workflow/branch_matching_scripts/` (see the main
+> [README](../../README.md)).
+>
+> This README describes only the early `first_order_qsm_match.py`. The other
+> files in this folder are earlier versions of the matching and data
+> extraction scripts and one-off utilities.
 
 Match first-order branches across two TreeQSM timepoints using stable geometric metrics.
 
@@ -31,13 +41,15 @@ Two metrics are used that remain stable across tree growth:
 1. **Height of Branch Insertion** (3× weight)
    - Z-coordinate of the first cylinder relative to tree base
    - Remains nearly constant as tree grows upward
-   - Default tolerance: ±0.5 meters
+   - Default tolerance: ±0.3 m (`max_height_diff`; the interactive prompt
+     suggests 0.5 m)
 
 2. **Azimuthal Angle** (1× weight)
    - Angular position of branch from tree center (bird's eye view)
    - Computed from first 5 cylinders of each branch
    - In co-registered QSMs, this stays constant
-   - Default tolerance: ±45 degrees
+   - Default tolerance: ±15° (`max_azimuth_diff`; the interactive prompt
+     suggests 45°)
    - Uses circular mean to handle angle wrap-around correctly
 
 ### Algorithm Steps
@@ -65,8 +77,6 @@ The Hungarian algorithm finds the assignment that minimizes total cost while:
 ## Files
 
 - `first_order_qsm_match.py` - Main matching script
-- `test_branch_matching.py` - Quick test script
-- `ALGORITHM_EXPLANATION.txt` - Detailed technical documentation
 - `README.md` - This file
 
 ## Output Format
@@ -95,13 +105,13 @@ Results are saved as JSON with structure:
 ## Tuning Parameters
 
 ### Height Tolerance
-- **0.3m**: Very strict, only matches branches with minimal height shift
-- **0.5m**: Default, good for most tree growth
+- **0.3m**: Function default (`max_height_diff`); strict
+- **0.5m**: Default suggested by the interactive prompt
 - **0.7m**: Loose, allows significant height variation
 
 ### Azimuth Tolerance
-- **30°**: Very strict, only perfect angular alignment
-- **45°**: Default, allows typical branch reorientation during growth
+- **15°**: Function default (`max_azimuth_diff`); strict
+- **45°**: Default suggested by the interactive prompt
 - **60°+**: Loose, allows major shifts
 
 Adjust these if you see too many false matches or misses:

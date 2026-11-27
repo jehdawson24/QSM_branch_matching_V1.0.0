@@ -4,8 +4,12 @@ Sort files by tree ID and randomly select a subset of trees.
 This script helps organize QSM files by tree ID and select random subsets
 for processing. It uses the parse_filename function to extract tree IDs.
 
-By default, files are copied to a flat output directory. Use --organize flag
-to create subdirectories for each tree ID.
+Source directories are searched recursively for .mat files. Without -o only
+a summary is printed. With -o, files are copied to a flat output directory;
+use --organize to create subdirectories for each tree ID.
+
+--files-per-tree N keeps only trees with exactly N files (with -n, the random
+selection is made among those trees). -q/--quiet turns off progress messages.
 
 USAGE EXAMPLES:
 
@@ -26,6 +30,9 @@ USAGE EXAMPLES:
 
     # Process ALL files from two directories to flat output
     python file_sorting_by_tree_id.py /path/to/source1 /path/to/source2 -o /path/to/output/dir
+
+    # Copy every tree that has exactly 10 files, without progress messages
+    python file_sorting_by_tree_id.py /path/to/source/dir --files-per-tree 10 -o /path/to/output/dir -q
 """
 
 import os
@@ -255,15 +262,21 @@ def main():
     parser.add_argument(
         "--files-per-tree",
         type=int,
-        help="Only select trees with exactly this many files"
+        help="Only select trees with exactly this many files (with or without -n)"
     )
     parser.add_argument(
         "-v", "--verbose",
         action="store_true",
         default=True,
-        help="Print progress information (default: True)"
+        help="Print progress information (the default)"
     )
-    
+    parser.add_argument(
+        "-q", "--quiet",
+        dest="verbose",
+        action="store_false",
+        help="Do not print progress information (the summary and tree list are still printed)"
+    )
+
     args = parser.parse_args()
     
     # Collect files by tree ID from all source directories
@@ -279,10 +292,17 @@ def main():
     
     # Select random trees (or use all if num_trees is None)
     if args.num_trees is None:
-        # Use all trees
-        selected = files_by_tree
-        if args.verbose:
-            print(f"🎯 Using ALL {len(selected)} trees")
+        if args.files_per_tree is not None:
+            # Use every tree with exactly --files-per-tree files
+            selected = {tid: paths for tid, paths in files_by_tree.items()
+                        if len(paths) == args.files_per_tree}
+            print(f"📊 Using ALL {len(selected)} trees with exactly "
+                  f"{args.files_per_tree} files")
+        else:
+            # Use all trees
+            selected = files_by_tree
+            if args.verbose:
+                print(f"🎯 Using ALL {len(selected)} trees")
     else:
         if args.verbose:
             print(f"🎲 Randomly selecting {args.num_trees} trees...")

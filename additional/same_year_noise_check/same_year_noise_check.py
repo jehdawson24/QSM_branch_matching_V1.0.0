@@ -38,7 +38,10 @@ Usage:
     python3 same_year_noise_check.py --qsm-dir /path/to/2016/DATA_QSM_opt \
         --output /path/to/noise_check_out --n-trees 20 \
         [--study-dir /path/to/whole_dataset_run_3] [--trees 1008 817b] \
-        [--confidence 0.7] [--cost-threshold 3.25] [--seed 0]
+        [--confidence 0.7] [--cost-threshold 3.25] [--height-window 0.075] [--seed 0]
+
+    --confidence, --cost-threshold and --height-window default to the
+    matcher's own defaults (match_qsm_branches in branch_matching_v5.py).
 """
 
 import argparse

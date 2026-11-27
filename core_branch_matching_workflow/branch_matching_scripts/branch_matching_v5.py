@@ -32,7 +32,10 @@ How matching works
 
 4. Phase 3: sibling-anchor re-matching (run_phase3_parent_constrained_anchors).
    As Phase 2, but where enough anchors share the branch's parent, those
-   sibling anchors are used instead of the nearest anchors.
+   sibling anchors are used instead of the nearest anchors. The T2 branches
+   offered in Phase 3 are those of Phase 2's lower-confidence matches plus
+   unmatched ORDER-1 T2 branches only (see the note in
+   run_phase2_global_anchors).
 
 5. Final filter. Pairs in which both branches are order > 3 are discarded.
    Unmatched order 1-3 T1 branches are "lost"; unmatched order 1-3 T2
@@ -109,6 +112,23 @@ DEFAULT_MAX_COST_THRESHOLD = 3.25
 # 0 the term adds no cost and is left out of the confidence score.
 # The original value was 2.0.
 PARENT_BASE_WEIGHT = 0.0
+
+# Volume-gain limit (litres; TreeQSM BVol is in litres). A T1 branch smaller
+# than VOLUME_GAIN_LIMIT_L may not be matched to a T2 branch more than
+# VOLUME_GAIN_LIMIT_L larger than itself. T1 branches of VOLUME_GAIN_LIMIT_L
+# or more may grow by any amount.
+VOLUME_GAIN_LIMIT_L = 200.0
+
+
+def exceeds_volume_gain_limit(vol1, vol2):
+    """
+    True if a T1 branch of volume vol1 (litres) cannot be matched to a T2
+    branch of volume vol2 because it would have grown too much: vol1 is under
+    VOLUME_GAIN_LIMIT_L AND vol2 - vol1 is more than VOLUME_GAIN_LIMIT_L.
+    Used by compute_matching_cost (hard rejection) and by the candidate
+    filters of all three phases, so they always agree.
+    """
+    return vol1 < VOLUME_GAIN_LIMIT_L and (vol2 - vol1) > VOLUME_GAIN_LIMIT_L
 
 
 # ════════════════════════════════════════════════════════════════════════
@@ -637,7 +657,8 @@ def compute_matching_cost(metric1, metric2,
     higher of the two orders.
 
     Hard rejection (cost 99, confidence 0): T2 volume more than 200 L larger
-    than T1 volume while T1 volume is under 200 L.
+    than T1 volume while T1 volume is under 200 L (exceeds_volume_gain_limit).
+    T1 branches of 200 L or more may grow by any amount.
 
     Args:
         metric1, metric2: dicts from compute_candidate_branch_metrics.
@@ -660,10 +681,12 @@ def compute_matching_cost(metric1, metric2,
     vol2 = metric2.get('volume_m3', 0.0)
     avg_volume = (vol1 + vol2) / 2.0
 
-    # Azimuth: radial-distance-aware metric using law of cosines
-    # This accounts for the fact that the same angular difference means different
-    # 3D distances depending on how far branches are from the central axis.
-    # Formula: distance = sqrt(r1² + r2² - 2*r1*r2*cos(angle_diff))
+    # Azimuth: horizontal separation of the two branch bases around the trunk
+    # (law of cosines), divided by their mean radial distance:
+    #     sqrt(r1² + r2² - 2*r1*r2*cos(angle_diff)) / ((r1 + r2) / 2)
+    # Because of the division, the radius itself cancels out: for r1 == r2 the
+    # cost is 2*sin(angle_diff/2), i.e. it depends only on the angle. The
+    # radial distances only matter when they differ (r1 != r2).
     angle1 = metric1['azimuth_deg']
     angle2 = metric2['azimuth_deg']
     r1 = metric1.get('radial_dist_m', 0.0)
@@ -898,10 +921,9 @@ def compute_matching_cost(metric1, metric2,
                   + azimuth_cost + rank_cost + length_cost + anchor_tri_cost
                   + parent_base_cost + frac_attach_cost)
 
-    # Hard rejection: a branch under 200 L cannot gain more than 200 L
-    # (larger branches may grow by any amount)
-    vol_increase = vol2 - vol1
-    volume_hard_reject = vol_increase > 200.0 and vol1 < 200.0
+    # Hard rejection: a T1 branch under 200 L cannot gain more than 200 L
+    # (T1 branches of 200 L or more may grow by any amount)
+    volume_hard_reject = exceeds_volume_gain_limit(vol1, vol2)
 
     # Volume loss penalty: only apply for SEVERE loss (>80%)
     volume_loss_penalty = 0.0
@@ -1048,7 +1070,9 @@ def run_global_assignment(candidates_t1, candidates_t2, qsm_t1, qsm_t2,
       - the T2 branch base lies inside the cubic search region around the T1
         base (filter_candidates_by_cubic_region; if no T2 base is inside,
         every T2 branch is considered)
-      - T2 volume is not more than 200 L larger than T1 volume
+      - the pair passes the volume-gain limit (exceeds_volume_gain_limit:
+        a T1 branch under 200 L may not gain more than 200 L; T1 branches
+        of 200 L or more may grow by any amount)
       - cost <= get_size_adaptive_threshold(T1 volume, max_cost_threshold)
       - confidence >= confidence_threshold
 
@@ -1089,7 +1113,8 @@ def run_global_assignment(candidates_t1, candidates_t2, qsm_t1, qsm_t2,
         for j in filter_candidates_by_cubic_region(m1, candidates_t2, qsm_t1, qsm_t2,
                                                    height_window_pct=height_window_pct):
             m2 = candidates_t2[j]
-            if m2['volume_m3'] - v1 > 200.0:
+            # Volume-gain limit: only T1 branches under 200 L are capped
+            if exceeds_volume_gain_limit(v1, m2['volume_m3']):
                 continue
             b1, b2 = m1['branch_idx'], m2['branch_idx']
             cost, conf = compute_matching_cost(
@@ -1217,13 +1242,16 @@ def run_phase2_global_anchors(phase1_matches, phase1_lost, phase1_gained,
     Anchors are Phase 1 matches with confidence ≥ anchor_confidence_threshold.
     These are locked in and never re-evaluated.
 
-    Every other T1 branch (Phase 1 lost, or matched with confidence below
-    anchor_confidence_threshold) is re-matched one at a time, lowest base
-    first, against the T2 branches that are not anchors. Each candidate is
+    Every other T1 branch (Phase 1 lost, i.e. unmatched order 1-3, or matched
+    with confidence below anchor_confidence_threshold) is re-matched one at a
+    time, lowest base first. The T2 pool is the T2 side of the lower-confidence
+    Phase 1 matches plus the Phase 1 gained branches (unmatched order 1-3);
+    each T2 branch can be taken once. Each candidate in the cubic region is
     scored with compute_matching_cost plus an anchor-triangulation term
-    (how well the distances to the n nearest anchors are preserved). The
-    lower-confidence Phase 1 match is released first, so it survives only
-    if it passes the thresholds again here.
+    (how well the distances to the n nearest anchors are preserved). Only
+    the lowest-cost candidate is tested against the thresholds; if it fails,
+    the T1 branch is left unmatched. The lower-confidence Phase 1 match is
+    released first, so it survives only if it passes again here.
 
     If fewer than min_anchors exist, Phase 2 is skipped entirely.
 
@@ -1356,7 +1384,8 @@ def run_phase2_global_anchors(phase1_matches, phase1_lost, phase1_gained,
             m2 = metrics_lookup_t2.get(t2_idx)
             v2 = m2['volume_m3']
 
-            if (v2 - v1) > 200.0:
+            # Volume-gain limit: only T1 branches under 200 L are capped
+            if exceeds_volume_gain_limit(v1, v2):
                 continue
             spatial_cont = compute_spatial_containment(qsm_t1, t1_idx, qsm_t2, t2_idx)
             base_pos_dist = compute_base_position_distance(qsm_t1, t1_idx, qsm_t2, t2_idx)
@@ -1531,9 +1560,14 @@ def run_phase3_parent_constrained_anchors(phase2_matches, phase2_lost, phase2_ga
     Strategy:
     1. Identify all high-confidence matches (anchors) from Phase 2 results.
     2. For each uncertain/lost branch, find sibling anchors (same parent).
-    3. If sufficient sibling anchors (adaptive minimum), triangulate using only siblings.
-    4. If insufficient sibling anchors, fall back to global nearest anchors.
-    5. Re-match using Phase 1 metrics + sibling/global triangulation.
+    3. If sufficient sibling anchors (adaptive minimum), triangulate using
+       ALL of them (not just the nearest n).
+    4. If insufficient sibling anchors, fall back to the n nearest anchors.
+    5. Re-match greedily, lowest first, as in Phase 2 (only the lowest-cost
+       candidate is tested). The T2 pool is the T2 side of Phase 2's
+       lower-confidence matches plus phase2_gained, which holds unmatched
+       ORDER-1 T2 branches only.
+    Skipped only if there are no anchors (no minimum count, unlike Phase 2).
 
     Returns:
         final_matches, final_lost, final_gained, phase3_report
@@ -1669,7 +1703,8 @@ def run_phase3_parent_constrained_anchors(phase2_matches, phase2_lost, phase2_ga
             m2 = metrics_lookup_t2.get(t2_idx)
             v2 = m2['volume_m3']
 
-            if (v2 - v1) > 200.0:
+            # Volume-gain limit: only T1 branches under 200 L are capped
+            if exceeds_volume_gain_limit(v1, v2):
                 continue
             spatial_cont = compute_spatial_containment(qsm_t1, t1_idx, qsm_t2, t2_idx)
             base_pos_dist = compute_base_position_distance(qsm_t1, t1_idx, qsm_t2, t2_idx)
@@ -1937,6 +1972,11 @@ def save_matching_results(result, output_path):
     """
     Save matching results to JSON file.
 
+    Keys: num_matched/num_lost/num_gained, matches (t1_branch, t2_branch,
+    cost, confidence; 0-based indices), lost_branches, gained_branches
+    (orders 1-3), and metrics_t1/metrics_t2, which list FIRST-ORDER branches
+    only (branch_idx, height_m, azimuth_deg, volume_m3 in litres).
+
     Args:
         result: Dict from match_qsm_branches()
         output_path: Path to save JSON output
@@ -1972,8 +2012,16 @@ def save_matching_results_csv(result, output_path, t1_name="T1", t2_name="T2"):
     Save matching results to CSV format.
 
     Creates two CSV files:
-    1. Summary file: Overall matching statistics
-    2. Matches file: Detailed per-branch matching information
+    1. {base}_matching_summary.csv: overall matching statistics. "Match
+       success rate" = matches / all non-trunk T1 branches (every order).
+    2. {base}_branch_matches.csv: one row per matched pair (Status MATCHED,
+       or CROSS_ORDER when the two branches have different orders), per
+       lost T1 branch (LOST) and per gained T2 branch (GAINED).
+
+    KNOWN ISSUE: the Base_Position_Diff_m column is always 'N/A' and
+    Diameter_Change_Ratio is always 0, because the metric dicts have no
+    'base_position_distance' or 'diameter_m' keys (see the comment below).
+    The *_Volume_m3 columns hold litres despite the name.
 
     Args:
         result: Dict from match_qsm_branches()

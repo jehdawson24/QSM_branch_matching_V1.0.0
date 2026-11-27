@@ -1,4 +1,9 @@
-# Bi-Temporal QSM Branch Matching Algorithm
+# Bi-Temporal QSM Branch Matching Algorithm (superseded)
+
+> **Not current.** This is an early matching approach, superseded and kept
+> for reference only. It is not used by the current pipeline. The current
+> branch matching code is in `core_branch_matching_workflow/branch_matching_scripts/`
+> (see the main [README](../../../README.md)).
 
 ## Overview
 
@@ -283,16 +288,16 @@ Columns:
 
 If you use this tool in your research, please cite appropriately and acknowledge:
 - TreeQSM: Raumonen, P., et al. (2013). Fast Automatic Precision Tree Models from Terrestrial Laser Scanner Data.
-- This matching algorithm: [Add your citation/DOI here]
+- This repository: see the Citation section of the main [README](../../../README.md#citation).
 
 ## License
 
-[Add your license here]
+See the Licence section of the main [README](../../../README.md#licence) and the
+repository [`LICENSE`](../../../LICENSE).
 
 ## Contact
 
-For questions, issues, or contributions:
-[Add your contact information]
+See the Contact section of the main [README](../../../README.md#contact).
 
 ## Acknowledgments
 

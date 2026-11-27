@@ -2,11 +2,19 @@
 """
 Artificially prune branches from QSM files for matching algorithm uncertainty testing.
 
-This script randomly removes branches at each order level from QSM files to test
-the robustness of the branch matching algorithm. The pruning strategy is:
-  - Remove 5 branches per order if that order has ≥10 branches
-  - Remove floor(count/2) branches if order has 5-9 branches
-  - Skip pruning if order has <5 branches
+This script randomly removes branches of orders 1-4 from QSM files to test
+the robustness of the branch matching algorithm. The trunk (order 0) and
+orders above 4 are never selected directly. For each of orders 1-4:
+  - Remove 5 branches if that order has ≥10 branches
+  - Remove floor(count/2) branches if the order has 5-9 branches
+  - Skip the order if it has <5 branches
+All descendants of a removed branch are removed with it (whatever their order).
+
+Every .mat file in the directory is processed. With --seed, the random
+generator is re-seeded with the same seed before each file.
+
+To test the matcher, run the branch matching pipeline with the ORIGINAL QSM
+as T1 and its pruned copy as T2 (see analyze_pruning_accuracy.py).
 
 Usage:
     python3 artificial_pruning_script.py <qsm_directory> [-o <output_directory>] [--seed <seed>]
@@ -24,6 +32,8 @@ Examples:
 Output:
     - Pruned QSM files: {original_name}_artificially_pruned.mat
     - Pruning details: {original_name}_artificially_pruned_pruning_details.csv
+      Columns: branch_id (0-based), order, volume_L (TreeQSM BVol, litres),
+      length_m, directly_pruned (False for descendants of a pruned branch).
 """
 
 import os
@@ -124,7 +134,7 @@ def get_pruning_details(qsm, branches_to_prune_indices):
         details.append({
             'branch_id': int(bi),
             'order': int(BOrd[bi]),
-            'volume_m3': float(BVol[bi]) if len(BVol) > bi else 0.0,
+            'volume_L': float(BVol[bi]) if len(BVol) > bi else 0.0,  # TreeQSM BVol is in litres
             'length_m': float(BLen[bi]) if len(BLen) > bi else 0.0,
             'directly_pruned': is_directly_pruned,
         })
@@ -139,9 +149,18 @@ def prune_qsm(qsm, branches_to_prune_indices):
     Instead of deleting rows and reindexing, this approach marks branches as "non-existent"
     by setting their key arrays to NaN. This way:
     - Array dimensions remain the same (no reindexing needed)
-    - Branches won't appear in matching (NaN metrics are filtered out)
     - Cylinders are marked as orphaned (BoC set to NaN)
-    - Parent-child relationships are cleared
+    - Parent-child relationships are cleared (BChi)
+
+    Note: the NaNs are written to the saved .mat file, but they do not survive
+    reloading. qsm_loader.load_treeqsm casts BOrd, BoC, BPar and FCB to int64,
+    and casting NaN to an integer is platform-dependent (it gives 0 on Apple
+    Silicon; other platforms may give a large negative value). The pruned
+    branches are then
+    left out of branch matching because their BOrd is not > 0
+    (branch_matching_v5 only takes branches with BOrd > 0), not because NaN
+    metrics are filtered. On a platform where NaN becomes 0, pruned branches
+    look like extra order-0 (trunk) branches to any other code.
     
     Args:
         qsm: QSM dict (will be deep-copied, original untouched)
@@ -277,7 +296,7 @@ def process_qsm_file(qsm_path, output_dir, seed=None):
         # Save pruning details CSV
         csv_path = Path(output_dir) / f"{filename}_artificially_pruned_pruning_details.csv"
         with open(csv_path, 'w', newline='') as f:
-            writer = csv.DictWriter(f, fieldnames=['branch_id', 'order', 'volume_m3', 'length_m', 'directly_pruned'])
+            writer = csv.DictWriter(f, fieldnames=['branch_id', 'order', 'volume_L', 'length_m', 'directly_pruned'])
             writer.writeheader()
             writer.writerows(pruning_details)
         
@@ -312,10 +331,7 @@ def main():
     parser.add_argument('--seed',
                        type=int,
                        help='Random seed for reproducibility')
-    parser.add_argument('-v', '--verbose',
-                       action='store_true',
-                       help='Print detailed output')
-    
+
     args = parser.parse_args()
     
     qsm_dir = Path(args.qsm_directory)

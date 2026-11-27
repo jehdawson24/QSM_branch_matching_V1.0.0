@@ -3,10 +3,21 @@
 Generate uncertainty analysis dataset for branch matching algorithm validation.
 
 This script:
-1. Selects NUM_TREES (80) random trees from branch_matches_final subdirectory
-2. For each tree, randomly selects 5 branches from the T1_Branch_ID column in branch_matches.csv
-3. Marks these branches in the corresponding trunk_matched .mat file for CloudCompare visualization
-4. Creates a CSV tracking which branches were marked for manual verification
+1. Selects NUM_TREES (80) random tree subfolders from --branch-matches-dir
+   (folders named wytham_<tree_id>_None_<year2>)
+2. For each tree, randomly selects 5 branches from the T1_Branch_ID column in
+   branch_matches.csv, only among rows with T1_Volume_m3 >= 2.0 (that column
+   holds TreeQSM BVol, which is in LITRES despite its name, so this is >= 2 L)
+3. Marks these branches in the tree's T1 (2016, no year in the name)
+   *_trunk_matched.mat file: all branch orders are raised by 1 and the marked
+   branches set to order 0, as in mark_gained_lost_branches.py. The output is
+   <tree_id>_match_uncertainty_marked.mat in --output-dir.
+4. Creates a CSV (uncertainty_tracking.csv by default) listing the marked
+   branch IDs, with empty columns for manual verification
+
+The marked files are .mat; to view them in CloudCompare, convert them to .ply
+first with core_branch_matching_workflow/qsm_to_ply_visualisation_scripts/
+qsm_ply_vis_pipeline.py.
 
 Usage:
     python3 branch_matching_uncertainty_analysis.py \
@@ -82,16 +93,17 @@ def load_branch_matches_csv(subdir_path):
         return None
 
 
-def select_random_branches(df, num_branches=5, min_volume_m3=2.0):
+def select_random_branches(df, num_branches=5, min_volume_L=2.0):
     """
     Randomly select branch IDs from T1_Branch_ID column, filtered by minimum volume.
-    
-    Volume data comes from the T1_Volume_m3 column in the branch_matches.csv file.
-    
+
+    Volume data comes from the T1_Volume_m3 column in the branch_matches.csv file,
+    which holds TreeQSM BVol in LITRES (the column name is a misnomer).
+
     Args:
         df: DataFrame from branch_matches.csv (must include T1_Branch_ID and T1_Volume_m3)
         num_branches: Number of branches to select
-        min_volume_m3: Minimum branch volume in cubic metres (default: 2.0)
+        min_volume_L: Minimum branch volume in litres (default: 2.0)
     
     Returns:
         List of selected T1_Branch_ID values (as integers)
@@ -101,7 +113,7 @@ def select_random_branches(df, num_branches=5, min_volume_m3=2.0):
     
     # Filter by volume if T1_Volume_m3 column exists
     if 'T1_Volume_m3' in df.columns:
-        df_filtered = df[df['T1_Volume_m3'] >= min_volume_m3]
+        df_filtered = df[df['T1_Volume_m3'] >= min_volume_L]
     else:
         df_filtered = df
     
@@ -300,7 +312,7 @@ Example:
         
         # Select random branches from T1_Branch_ID (volume >= 2.0 L; the CSV's
         # *_Volume_m3 columns hold TreeQSM BVol, which is in litres)
-        selected_branches = select_random_branches(df, NUM_BRANCHES_PER_TREE, min_volume_m3=2.0)
+        selected_branches = select_random_branches(df, NUM_BRANCHES_PER_TREE, min_volume_L=2.0)
         
         if not selected_branches:
             print(f"  WARNING: No branches selected, skipping")

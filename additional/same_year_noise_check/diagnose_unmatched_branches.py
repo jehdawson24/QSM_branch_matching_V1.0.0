@@ -30,12 +30,25 @@ Step 3 - for every one_to_one pair, evaluate the matcher's own gates on
     breakdown and the raw metric differences. Pairs that pass every gate
     but are still unmatched lost out during assignment.
 
+Ablation (--drop-terms parent_base and/or spatial_containment): the named
+    terms are removed from both the matcher's cost and its confidence (for
+    the matcher run and for the Step 3 evaluation), to test how much each
+    term contributes.
+
 Outputs (in --output, default <pairs-root>/..):
-    diagnosis_branches.csv   one row per A branch (orders 1-3)
+    diagnosis_branches.csv   one row per A branch (orders 1-3); with
+                             --drop-terms the name gets a suffix per dropped
+                             term, e.g. diagnosis_branches_no_parent_base.csv
     and a printed summary.
 
 Usage:
-    python3 diagnose_unmatched_branches.py --pairs-root /path/to/same_year_noise_check_run1/pairs
+    python3 diagnose_unmatched_branches.py --pairs-root /path/to/same_year_noise_check_run1/pairs \
+        [--output DIR] [--trees 1008 817b] [--step 0.02] [--tol-factor 1.5] [--tol-min 0.03] \
+        [--min-overlap 0.5] [--confidence C] [--cost-threshold C] [--height-window W] \
+        [--drop-terms parent_base spatial_containment]
+
+    --confidence, --cost-threshold and --height-window default to the
+    matcher's own defaults.
 """
 
 import argparse

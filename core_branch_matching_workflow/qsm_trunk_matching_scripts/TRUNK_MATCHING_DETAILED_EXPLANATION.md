@@ -1,44 +1,43 @@
 # Trunk Matching Algorithm — Detailed Technical Explanation
 
-**File:** `trunk_matching_algorithm.py`  
-**Purpose:** Match QSM trunks between timepoints, detect divergence points, and upgrade branch orders above divergence.
+**File:** `trunk_matching_algorithm.py` (run through `run_batch_matching.py` or `run_trunk_matching.py`)
+**Purpose:** For each tree, choose the T1/T2 QSM pair whose trunks agree to the greatest height, cut both trunks at the height where they stop agreeing, and upgrade branch orders above the cut.
 
 ---
 
 ## Overview
 
-The trunk matching algorithm solves a critical problem in temporal tree modeling:
+TreeQSM can follow a different path up the trunk in two reconstructions of the same tree. For example, at a fork one QSM may continue the trunk up the left stem and the other up the right stem. Branch orders above that point are then not comparable between T1 and T2. Trunk matching:
 
-**Problem:** When comparing TreeQSM reconstructions between two timepoints (T1 and T2), the trunk may have grown, shifted position, or been reconstructed differently. We need to:
-1. Identify which T1 cylinder corresponds to which T2 cylinder along the shared trunk
-2. Detect the height at which the trunks diverge (one QSM took a slightly different path)
-3. Upgrade branch orders above the divergence point to reflect the structural change
+1. finds the height up to which the two trunk centre-lines agree,
+2. picks, from all the T1 × T2 QSM iterations of a tree, the pair that agrees to the greatest height, and
+3. cuts both trunks at that height. Above the cut, the trunk cylinders become a new order-1 branch and every branch above the cut is upgraded by +1.
 
-**Solution:** A two-tier divergence detection system:
-- **Tier 1 (Primary):** Spatial+Angle Congruence—requires BOTH spatial proximity (<50cm) AND directional alignment (<25°)
-- **Tier 2 (Fallback):** Fork Detection—identifies sharp V-forks (>60° divergence) as backup
+The two scans are co-registered, so the trunks are compared at the **same absolute heights** and cut at the **same absolute height**.
+
+Divergence is detected by a single spatial + angle check: the trunks diverge where their directions differ by more than 25°, or where their centres are more than 0.5 m apart. The distance check only applies from 0.2 m above the lowest first-order branch.
 
 ---
 
 ## Pipeline Overview
 
 ```
-1. Load all QSM iterations for T1 and T2, grouped by tree ID
+process_tree_matching(tree_id, ...)
+1. load_qsm_directory: load all QSM iterations of the tree for T1 and for T2
    ↓
-2. Extract trunk structure (ordered cylinder arrays, center points)
+2. match_qsm_trunks: FOR EACH T1 × T2 pair → find_trunk_divergence
+   a. Sample both trunk centre-lines at the same absolute heights
+      (shared height range)
+   b. detect_spatial_angle_divergence
+   c. Cut height = grid height of the divergence; each trunk is cut at its
+      cylinder boundary nearest to it
+   → keep the pair with the greatest agreement_height
    ↓
-3. FOR EACH T1 × T2 pair:
-   a. Resample both trunks to matched fractional heights (0–1 scale)
-   b. Apply Tier 1: Spatial+Angle Divergence Detection
-   c. If no divergence found → apply Tier 2: Fork Detection
-   d. Determine cutoff height
+3. upgrade_orders_above_cutoff (T1 and T2 of the chosen pair):
+   split the trunk at the cut into a new order-1 branch, cascade +1 to offspring
    ↓
-4. FOR EACH matched pair:
-   a. Select the pair with trunks agreeing to greatest height
-   b. Split trunk branch above divergence point into new order-1 branch
-   c. Cascade +1 order upgrade to all offspring branches
-   ↓
-5. Save modified .mat files with updated branch orders
+4. save_matched_qsms: best_matches_master/<stem>_trunk_matched.mat (compressed)
+   and tree_<id>/metadata.txt
 ```
 
 ---
@@ -47,131 +46,73 @@ The trunk matching algorithm solves a critical problem in temporal tree modeling
 
 ### QSM Loading with Derived Fields
 
+`load_qsm_with_derived(filepath)` calls the shared loader `qsm_loader.load_treeqsm`. That loader returns 0-indexed arrays (`BoC`, `BPar`, `BChi`, `FCB`, `CPar`) and the raw MATLAB `BoC` matrix as `BoC_raw`. Two derived fields are added:
+
 ```python
-def load_qsm_with_derived(filepath: str) -> Dict:
-    """Load QSM and add derived fields needed for trunk matching."""
-    
-    qsm = load_treeqsm(filepath)  # Load from .mat file
-    
-    # DERIVE: Cylinder-level branch order (from branch assignment)
-    BoC = qsm['BoC']              # Branch-of-cylinder array (0-indexed)
-    BOrd = qsm['BOrd']            # Branch orders (per branch)
-    cyl_branch_order = BOrd[BoC]  # Lookup table: cyl_idx → branch order
-    
-    # DERIVE: Position of each cylinder within its branch
-    if 'BoC_raw' in qsm:          # Original MATLAB array (before 0-indexing)
-        position_in_branch = BoC_raw[:, 2]  # Column 2 is within-branch position
-    else:
-        position_in_branch = zeros(n_cylinders)
-    
-    return {**qsm, 'cyl_branch_order': cyl_branch_order, 'position_in_branch': position_in_branch}
+cyl_branch_order   = BOrd[BoC]        # branch order of each cylinder (-1 if BoC invalid)
+position_in_branch = BoC_raw[:, 2]    # position of each cylinder within its branch
+                                      # (zeros if BoC_raw is missing or has < 3 columns)
 ```
 
 ### Trunk Extraction
 
 ```python
-def extract_ordered_trunk_cylinders(qsm: Dict) -> np.ndarray:
-    """
-    Find all trunk cylinders (cyl_branch_order == 0) and sort them from
-    base (lowest z) to tip (highest z) using position_in_branch.
-    
-    Returns:
-        1-D array of cylinder indices, ordered base → tip
-    """
-    trunk_mask = qsm['cyl_branch_order'] == 0
-    trunk_indices = np.where(trunk_mask)[0]
+def extract_ordered_trunk_cylinders(qsm) -> np.ndarray:
+    trunk_indices = np.where(qsm['cyl_branch_order'] == 0)[0]
+    if len(trunk_indices) == 0:
+        raise ValueError("No trunk cylinders found (branch order 0)")
     positions = qsm['position_in_branch'][trunk_indices]
-    return trunk_indices[np.argsort(positions)]  # Sort by position
+    return trunk_indices[np.argsort(positions)]     # base → top, by position in branch
 ```
 
-This ensures trunk cylinders are processed in their natural growth order (base to top), which is crucial for divergence detection.
-
-### Trunk Structure Summary
-
-```python
-def extract_trunk_structure(qsm: Dict) -> Dict:
-    """Extract comprehensive trunk geometry."""
-    ordered = extract_ordered_trunk_cylinders(qsm)
-    
-    # Cylinder center = start position + 0.5 × length × axis direction
-    trunk_centers = [Sta[idx] + 0.5 * Len[idx] * Axe[idx] for idx in ordered]
-    
-    return {
-        'ordered_indices': ordered,           # Cylinder indices (base → tip)
-        'points': np.array(trunk_centers),    # (N, 3) center coordinates
-        'n_cylinders': len(ordered),
-        'total_length': sum(Len[ordered]),
-        'mean_radius': mean(Rad[ordered]),
-        'base_radius': Rad[ordered[0]],
-        'top_radius': Rad[ordered[-1]]
-    }
-```
+`extract_trunk_structure(qsm)` returns the ordered indices together with the trunk **cylinder centres**, `Sta + 0.5 × Len × Axe` (`'points'`, shape N × 3). It also returns the radii, lengths, total length, mean, base and top radius.
 
 ---
 
-## Resampling to Matched Fractional Heights
+## Comparing the Trunks at the Same Absolute Heights
 
-### Problem
-T1 and T2 trunks may have:
-- Different numbers of cylinders (N1 ≠ N2)
-- Different base heights (z1[0] ≠ z2[0])
-- Different total heights (z1[-1] - z1[0] ≠ z2[-1] - z2[0])
-
-Direct comparison is impossible.
-
-### Solution: Fractional Height Interpolation
+T1 and T2 trunks usually have different numbers of cylinders, slightly different base heights and different top heights. `find_trunk_divergence` compares them only over the height range that both trunks cover:
 
 ```python
-# Define fractional height positions: 0 = base, 1 = tip
-n_compare = min(len(pts1), len(pts2))  # Use smaller trunk's cylinder count
-fracs = np.linspace(0, 1, n_compare)   # [0, 1/(N-1), 2/(N-1), ..., 1]
+z1, z2 = pts1[:, 2], pts2[:, 2]                 # centre heights, base → top
+z_lo = max(z1[0], z2[0])                        # higher of the two trunk bases
+z_hi = min(z1[-1], z2[-1])                      # lower of the two trunk tops
+shared_range = max(z_hi - z_lo, 0)
+n_compare = max(min(len(pts1), len(pts2)), 2)   # smaller trunk's cylinder count
+z_grid = np.linspace(z_lo, z_hi, n_compare)     # same absolute heights for both
 
-# Map fractional heights to absolute z-coordinates
-z_min_1, z_max_1 = z1[0], z1[-1]
-z_min_2, z_max_2 = z2[0], z2[-1]
-
-target_z_1 = z_min_1 + fracs * (z_max_1 - z_min_1)
-target_z_2 = z_min_2 + fracs * (z_max_2 - z_min_2)
-
-# Linear interpolate (X, Y, Z) at target heights
-interp1 = np.zeros((len(fracs), 3))
-interp2 = np.zeros((len(fracs), 3))
-
-for dim in range(3):
-    interp1[:, dim] = np.interp(target_z_1, z1, pts1[:, dim])
-    interp2[:, dim] = np.interp(target_z_2, z2, pts2[:, dim])
+# x, y, z of each centre-line at the grid heights (linear interpolation).
+# Heights are made non-decreasing first (np.maximum.accumulate), so a trunk
+# that dips slightly is treated as flat over the dip.
+interp1 = interp_at_heights(pts1, z1, z_grid)
+interp2 = interp_at_heights(pts2, z2, z_grid)
 ```
 
-**Result:** Both trunks now have the same number of points (N), at matched fractional heights. Comparison is height-independent.
+Point `i` of both arrays is at the same height `z_grid[i]`, so the comparison is made at the same absolute height in both trunks. Any part of the taller trunk above `z_hi`, or of the lower-based trunk below `z_lo`, is never compared.
 
-**Example:** Two 15m and 20m tall trunks:
-- Fracs: [0, 0.1, 0.2, ..., 1.0] (same for both)
-- T1 target_z: [0, 1.5, 3.0, ..., 15.0]
-- T2 target_z: [0, 2.0, 4.0, ..., 20.0]
-- Interpolated points compared at matched fractional positions, not absolute heights
+**Example:** the T1 trunk centres run from 0.3 m to 18.3 m (60 cylinders) and the T2 trunk centres run from 0.5 m to 20.5 m (70 cylinders).
+- Shared range: 0.5 m to 18.3 m (17.8 m). `n_compare` = 60, so the grid spacing is 17.8 / 59 ≈ 0.30 m.
+- Both trunks are sampled at 0.50, 0.80, 1.10, …, 18.3 m.
 
 ---
 
-## Tier 1: Spatial + Angle Divergence Detection
+## Divergence Detection: Spatial + Angle Check
 
 ### Purpose
-Detect true trunk divergence by requiring **both** spatial proximity AND directional alignment. This prevents:
-- False positives from complex base geometry (roots, buttressing)
-- Confusion between different trunk paths
+Detect where the two trunk centre-lines stop agreeing, either because they point in different directions or because they are far apart. The distance check is not used near the base, where roots and buttressing make the centre-line unreliable.
 
-### Height-Aware Thresholds
-
-The algorithm applies different checks based on tree height:
+### When each check applies
 
 ```
-BELOW FIRST ORDER BRANCH HEIGHT (≤20% of trunk):
-  - Only angle check (to catch divergence at/near branching)
-  - Rationale: Base is complex (roots), spatial proximity not reliable
-  
-ABOVE FIRST ORDER BRANCH HEIGHT (>20% of trunk):
-  - Both angle AND spatial checks
-  - Rationale: Main trunk region where spatial proximity is meaningful
+ANGLE CHECK:   at every grid point checked.
+
+SPATIAL CHECK: only where the grid height is more than 0.2 m above the
+               lowest first-order branch (the lower of the two QSMs' values).
+               If neither QSM has a first-order branch: only after 30% of
+               the grid points (i / n_compare > 0.3).
 ```
+
+The lowest first-order branch height is the base of its first cylinder, `Sta[FCB[b], 2]`, minimised over all branches with `BOrd == 1`.
 
 ### Algorithm
 
@@ -179,495 +120,236 @@ ABOVE FIRST ORDER BRANCH HEIGHT (>20% of trunk):
 def detect_spatial_angle_divergence(interp1, interp2, qsm1, qsm2,
                                     spatial_distance_threshold_m=0.5,
                                     direction_angle_threshold_deg=25.0) -> int:
-    
-    # Find height of first first-order branch (BOrd==1)
+
+    # Lowest first-order branch base, over both QSMs
     first_order_heights = []
-    for qsm in [qsm1, qsm2]:
-        fo_indices = np.where(BOrd == 1)[0]
-        if len(fo_indices) > 0:
-            first_order_z = min(Sta[cyl, 2] for cyl in fo_indices)
-            first_order_heights.append(first_order_z)
-    
+    for qsm in (qsm1, qsm2):
+        zs = [qsm['Sta'][qsm['FCB'][b], 2] for b in np.where(qsm['BOrd'] == 1)[0]]
+        if zs:
+            first_order_heights.append(min(zs))
     first_branch_height = min(first_order_heights) if first_order_heights else None
-    
-    # Walk up trunk comparing directions
-    angle_threshold_rad = np.deg2rad(direction_angle_threshold_deg)  # 25° = 0.436 rad
-    
-    for i in range(1, len(interp1) - 2):
-        current_frac = i / len(interp1)
-        
+
+    for i in range(1, len(interp1) - 2):           # grid points 1 … n-3
         # === ANGLE CHECK (always active) ===
-        # Direction vectors at this height
-        vec1 = interp1[i+1] - interp1[i]  # T1 growth direction
-        vec2 = interp2[i+1] - interp2[i]  # T2 growth direction
-        
-        # Normalize
-        vec1_norm = vec1 / ||vec1||
-        vec2_norm = vec2 / ||vec2||
-        
-        # Angle between directions
-        dot_prod = clip(vec1_norm · vec2_norm, -1, 1)
-        angle_between = arccos(abs(dot_prod))  # abs() for direction symmetry
-        
-        if angle_between > angle_threshold_rad:  # >25°
-            return i  # Divergence detected
-        
-        # === SPATIAL CHECK (conditional on height) ===
-        apply_spatial_check = False
-        
+        vec1 = interp1[i+1] - interp1[i]           # T1 direction
+        vec2 = interp2[i+1] - interp2[i]           # T2 direction
+        # (skipped if either vector has zero length)
+        angle = arccos(abs(dot(unit(vec1), unit(vec2))))   # abs(): 0–90°
+        if angle > 25°:
+            return i
+
+        # === SPATIAL CHECK (conditional) ===
         if first_branch_height is not None:
-            current_height = interp1[i, 2]
-            if current_height > first_branch_height + 0.2:  # 20cm past first branch
-                apply_spatial_check = True
+            apply = interp1[i, 2] > first_branch_height + 0.2    # 0.2 m above
         else:
-            if current_frac > 0.3:  # Fallback: 30% of trunk height
-                apply_spatial_check = True
-        
-        if apply_spatial_check:
-            spatial_distance = ||interp1[i] - interp2[i]||
-            
-            if spatial_distance > spatial_distance_threshold_m:  # >0.5m
-                return i  # Divergence detected
-    
-    return -1  # No divergence (fully congruent)
+            apply = i / len(interp1) > 0.3                        # 30% fallback
+        if apply and norm(interp1[i] - interp2[i]) > 0.5:        # > 0.5 m apart
+            return i
+
+    return -1   # no divergence found
 ```
 
-### Interpretation
-
-- **Return value i ≥ 0:** Divergence detected at fractional height index i
-- **Return value -1:** No divergence (trunks fully congruent throughout)
-
-**Example:** If 50-point interpolated trunk and return value is 30:
-- Divergence at fractional height = 30/50 = 0.6 (60% up trunk)
-- Physical height in T1: z1[0] + 0.6 × (z1[-1] - z1[0])
+The return value is an index into `z_grid`: the trunks are taken to diverge at height `z_grid[i]`.
 
 ---
 
-## Tier 2: Fork Detection (Fallback)
+## Removed: Fork Check
+An earlier version ran a second "fork" check when this one found nothing, looking for trunk directions more than 60° apart at two consecutive steps. It could never fire: a fork needs two consecutive segments more than 60° apart, and every pair of consecutive segments includes one this check has already passed at 25°. It was removed, which does not change any result.
 
-### Purpose
-If Tier 1 doesn't detect divergence, check for sharp V-forks (two trunks growing in very different directions >60° apart).
+---
 
-### Algorithm
+## From Divergence Index to Cut
 
 ```python
-def detect_fork_divergence(interp1, interp2,
-                          direction_divergence_threshold_deg=60.0,
-                          confirmation_threshold_deg=45.0) -> int:
-    
-    divergence_threshold_rad = np.deg2rad(60.0)   # 60° = 1.047 rad
-    confirmation_threshold_rad = np.deg2rad(45.0) # 45° = 0.785 rad
-    
-    # Walk up trunks looking for divergence at k+1 confirmed by k+2
-    for k in range(len(interp1) - 2):
-        
-        # === STAGE 1: Detect divergence at k+1 ===
-        vec1_k1 = interp1[k+1] - interp1[k]
-        vec2_k1 = interp2[k+1] - interp2[k]
-        
-        vec1_k1_norm = vec1_k1 / ||vec1_k1||
-        vec2_k1_norm = vec2_k1 / ||vec2_k1||
-        
-        # Angle between T1 and T2 directions at k+1
-        dot_k1 = clip(vec1_k1_norm · vec2_k1_norm, -1, 1)
-        angle_k1 = arccos(abs(dot_k1))
-        
-        if angle_k1 <= divergence_threshold_rad:  # ≤60°
-            continue  # Not divergent here; try next point
-        
-        # === STAGE 2: Confirm divergence persists at k+2 ===
-        vec1_k2 = interp1[k+2] - interp1[k+1]
-        vec2_k2 = interp2[k+2] - interp2[k+1]
-        
-        vec1_k2_norm = vec1_k2 / ||vec1_k2||
-        vec2_k2_norm = vec2_k2 / ||vec2_k2||
-        
-        # Check consistency: each trunk continues its own direction
-        dot_k1_k2_t1 = clip(vec1_k1_norm · vec1_k2_norm, -1, 1)
-        angle_k1_k2_t1 = arccos(abs(dot_k1_k2_t1))  # T1 consistency
-        
-        dot_k1_k2_t2 = clip(vec2_k1_norm · vec2_k2_norm, -1, 1)
-        angle_k1_k2_t2 = arccos(abs(dot_k1_k2_t2))  # T2 consistency
-        
-        # Check that divergence persists
-        dot_k2 = clip(vec1_k2_norm · vec2_k2_norm, -1, 1)
-        angle_k2 = arccos(abs(dot_k2))
-        
-        # Confirm: both consistent AND divergent
-        t1_consistent = angle_k1_k2_t1 < confirmation_threshold_rad  # <45°
-        t2_consistent = angle_k1_k2_t2 < confirmation_threshold_rad  # <45°
-        still_divergent = angle_k2 > divergence_threshold_rad        # >60°
-        
-        if t1_consistent and t2_consistent and still_divergent:
-            return k  # Fork confirmed at k
-    
-    return -1  # No fork detected
-```
-
-### Three-Point Confirmation
-
-The algorithm looks at three consecutive points (k, k+1, k+2):
-- **k → k+1:** Initial divergence detection (T1 and T2 go different ways >60° apart)
-- **k+1 → k+2:** Consistency check (T1 continues its direction, T2 continues its direction)
-- **Result:** Both conditions must be true; prevents false positives from brief jitter
-
-**Visual Example:**
-```
-      k+2                    k+2
-       ↗↖ (divergent >60°)    ↗  (both consistent >45°)
-      /
-    k+1                      ↖ FORK DETECTED
-    /                      k+1
-   /
-  k
-  
-  (Divergence + Confirmation = Fork)
-```
-
----
-
-## Tier 1 vs Tier 2: Comparison
-
-| **Aspect** | **Tier 1 (Spatial+Angle)** | **Tier 2 (Fork Detection)** |
-|--|--|--|
-| **Primary Signal** | Spatial proximity + direction | Sharp V-forks in direction |
-| **Spatial Threshold** | 0.5m (50cm apart = diverged) | No spatial threshold |
-| **Angle Threshold** | 25° (strict directional match required) | 60° (only for sharp forks) |
-| **Height Dependency** | Yes (above first branch only) | No (applies everywhere) |
-| **Reliability** | High (requires both spatial and directional agreement) | Lower (catches only extreme divergence) |
-| **Primary Use Case** | Main trunk paths that drift slightly apart | Two completely different trunk paths (rare) |
-
----
-
-## Divergence Result Mapping
-
-After detecting divergence at fractional index `cutoff_frac_idx`, map back to physical heights:
-
-```python
-if cutoff_frac_idx >= 0:
-    # Fractional position where divergence occurs
-    cutoff_frac = fracs[cutoff_frac_idx]  # Value between 0 and 1
-    
-    # Map to absolute z-coordinates in original trunks
-    divergence_height_qsm1 = z1[0] + cutoff_frac * (z1[-1] - z1[0])
-    divergence_height_qsm2 = z2[0] + cutoff_frac * (z2[-1] - z2[0])
-    
-    # Height offset between divergence points (for same-height-different-position cases)
-    height_offset = abs(divergence_height_qsm1 - divergence_height_qsm2)
-    
-    # Map to cylinder indices
-    cutoff_idx1 = searchsorted(z1, divergence_height_qsm1, side='right')
-    cutoff_idx2 = searchsorted(z2, divergence_height_qsm2, side='right')
-    
+if cutoff_grid_idx < 0 or shared_range <= 0:
+    # No divergence over the shared range: no split
+    agreement_height = shared_range
+    cutoff_idx1 = cutoff_idx2 = -1
+    divergence_height_qsm1 = divergence_height_qsm2 = height_offset = None
 else:
-    # No divergence: trunks fully congruent
-    agreement_height = min(total_h1, total_h2)
-    cutoff_idx1 = -1
-    cutoff_idx2 = -1
+    cut_z = z_grid[cutoff_grid_idx]                 # ONE absolute cut height
+    agreement_height = cut_z - z_lo                 # measured from the shared base
+
+    # Each trunk: the cylinder boundary nearest cut_z. Candidate boundaries are
+    # the base heights (Sta z) of ordered trunk cylinders 1 … N-1, so the trunk
+    # always keeps at least its base cylinder. (-1 if the trunk has < 2 cylinders.)
+    cutoff_idx1 = argmin(|Sta_z(ordered1[1:]) - cut_z|) + 1
+    cutoff_idx2 = argmin(|Sta_z(ordered2[1:]) - cut_z|) + 1
+
+    divergence_height_qsm1 = Sta_z(ordered1[cutoff_idx1])   # actual cut heights
+    divergence_height_qsm2 = Sta_z(ordered2[cutoff_idx2])
+    height_offset = abs(divergence_height_qsm1 - divergence_height_qsm2)
+
+fraction_agreed = agreement_height / shared_range   (0 if shared_range is 0)
 ```
+
+`cutoff_index_qsm1/2` index the **ordered trunk cylinder array**. Cylinders from that index upwards are split off. The two indices usually differ, but both cuts are at (nearly) the same height. Each cut is within about half a cylinder length of `cut_z`, so the two cuts differ by up to about one cylinder length. `height_offset_at_divergence` records that difference.
+
+**Example (continued):** suppose the check returns grid index 40.
+- `cut_z` = 0.5 + 40 × 17.8 / 59 ≈ 12.57 m, and `agreement_height` = 12.57 − 0.5 ≈ 12.07 m.
+- `fraction_agreed` = 12.07 / 17.8 ≈ 0.68.
+- If the nearest T1 cylinder base is at 12.45 m and the nearest T2 base at 12.62 m, the trunks are cut at those heights and `height_offset_at_divergence` = 0.17 m.
+
+`find_trunk_divergence(qsm1, qsm2, verbose_debug=False)` returns all of these: `agreement_height`, `cutoff_index_qsm1`, `cutoff_index_qsm2`, `total_height_qsm1`, `total_height_qsm2`, `fraction_agreed`, `divergence_height_qsm1`, `divergence_height_qsm2` and `height_offset_at_divergence`. `total_height_qsm*` is the height span of each trunk's cylinder centres.
 
 ---
 
-## Order Upgrading Above Divergence Point
+## Order Upgrading Above the Cut
 
 ### Problem
-When trunks diverge at height h:
-- Cylinders below h: represent shared main trunk → remain order 0
-- Cylinders above h: represent separate paths → should be elevated to order 1 (first-order branches)
-- All offspring of these cylinders: cascade order upgrade by +1
+When the trunks are cut at height h:
+- Trunk cylinders below h are the shared main trunk and stay order 0.
+- Trunk cylinders above h become a new first-order branch (order 1).
+- Every branch attached above h, and all of its descendants, is upgraded by +1.
 
 ### Solution: Trunk Branch Splitting
 
-Since **BOrd is per-branch** (not per-cylinder), we can't partially upgrade a single trunk branch. Instead:
+`BOrd` is per branch, not per cylinder, so the trunk branch is split in two:
 
-1. **Create a new branch** for the above-divergence trunk portion
-2. **Reassign cylinders:** Move above-divergence cylinders to the new branch (update BoC)
-3. **Update relationships:** 
-   - New branch parent = original trunk branch
-   - Any first-order branches originating above divergence → parent becomes new branch (not trunk)
-4. **Cascade upgrade:** Increment BOrd by +1 for new branch and all offspring
+1. **Create a new branch** (index `n_br`, order 1, parent = trunk branch) for the trunk cylinders from `cutoff_index` upwards.
+2. **Reassign those cylinders** to the new branch in `BoC`.
+3. **Find the offspring branches:** a branch qualifies if one of its cylinders has a parent cylinder (`CPar`) among the above-cut trunk cylinders. The above-cut trunk cylinders themselves are excluded, and so is the trunk branch.
+4. **Reparent** each offspring branch whose parent was the trunk onto the new branch (`BPar`, `BChi`).
+5. **Cascade +1:** increment `BOrd` for each offspring branch and every descendant, following `BChi`. The new branch is not in the cascade; it was created at order 1.
 
 ### Algorithm
 
 ```python
 def upgrade_orders_above_cutoff(qsm, cutoff_index, verbose=True):
-    """
-    Upgrade branch orders for trunk portion above cutoff_index.
-    
-    Args:
-        qsm: QSM dict (deep-copied; original untouched)
-        cutoff_index: Index into ordered trunk cylinder array where divergence begins
-    
-    Returns:
-        New QSM with upgraded orders
-    """
-    out = deepcopy(qsm)
-    
-    # Identify cylinders above cutoff
+    out = deepcopy(qsm)                          # original untouched
     ordered_trunk = extract_ordered_trunk_cylinders(out)
-    cyls_above = ordered_trunk[cutoff_index:]
-    
-    # The trunk branch (should be same for all trunk cylinders)
+    if cutoff_index < 0 or cutoff_index >= len(ordered_trunk):
+        return out                               # no split
+
+    cyls_above   = ordered_trunk[cutoff_index:]
     trunk_branch = BoC[ordered_trunk[0]]
-    
-    n_br = len(BOrd)
-    new_branch_idx = n_br  # Index for new branch
-    
-    # === EXTEND BRANCH-LEVEL ARRAYS ===
-    
-    # New branch is order 1, parent is trunk
-    new_BOrd = append(BOrd, 1)
-    new_BPar = append(BPar, trunk_branch)
-    new_FCB = append(FCB, cyls_above[0])  # First cyl above cutoff
-    
-    # Compute volume for new branch (sum cylinder volumes above cutoff)
-    if 'BVol' in out:
-        vol_above = sum(π × Rad[cyls_above]² × Len[cyls_above])
-        new_BVol = append(BVol, vol_above)
-        new_BVol[trunk_branch] -= vol_above  # Subtract from trunk
-        out['BVol'] = new_BVol
-    
-    # Compute length for new branch
-    if 'BLen' in out:
-        len_above = sum(Len[cyls_above])
-        new_BLen = append(BLen, len_above)
-        new_BLen[trunk_branch] -= len_above
-        out['BLen'] = new_BLen
-    
-    out['BOrd'] = new_BOrd
-    out['BPar'] = new_BPar
-    out['FCB'] = new_FCB
-    
-    # === UPDATE BChi (parent-child relationships) ===
-    
-    # Extend BChi for new branch
-    new_BChi = empty(n_br + 1, dtype=object)
-    for i in range(n_br):
-        new_BChi[i] = BChi[i].copy() if BChi[i] is not None else array([])
-    new_BChi[new_branch_idx] = array([])
-    
-    # Find all branches originating from cylinders above cutoff
-    # (via CPar: which cylinders are children of above-cutoff cylinders?)
-    cyls_above_set = set(cyls_above)
-    offspring_cyls_set = {cyl for cyl in range(len(CPar))
-                          if CPar[cyl] in cyls_above_set}
-    
-    # What branches do these offspring cylinders belong to?
-    branches_to_upgrade = {BoC[cyl] for cyl in offspring_cyls_set}
-    
-    # Reassign parent of these branches: trunk → new branch
-    for branch_idx in branches_to_upgrade:
-        if new_BPar[branch_idx] == trunk_branch:
-            new_BPar[branch_idx] = new_branch_idx
-            # Move from trunk's children to new branch's children
-            new_BChi[new_branch_idx] = append(new_BChi[new_branch_idx], branch_idx)
-            new_BChi[trunk_branch] = array([b for b in new_BChi[trunk_branch] 
-                                             if b != branch_idx])
-    
-    # Add new branch to trunk's children
-    new_BChi[trunk_branch] = append(new_BChi[trunk_branch], new_branch_idx)
-    out['BPar'] = new_BPar
-    out['BChi'] = new_BChi
-    
-    # === REASSIGN CYLINDERS ===
-    new_BoC = BoC.copy()
-    for cyl in cyls_above:
-        new_BoC[cyl] = new_branch_idx
-    out['BoC'] = new_BoC
-    
-    # === UPDATE BoC_raw (if exists) ===
-    if 'BoC_raw' in out:
-        boc_raw = out['BoC_raw'].copy()
-        
-        # Update cylinders above cutoff: new branch index
-        for cyl in cyls_above:
-            boc_raw[cyl, 0] = new_branch_idx + 1  # 1-indexed for MATLAB
-            if boc_raw.shape[1] > 1:
-                boc_raw[cyl, 1] = 1  # Order for new branch
-        
-        out['BoC_raw'] = boc_raw
-    
-    # === CASCADE ORDER UPGRADE ===
-    # Increment BOrd by +1 for new branch and all its descendants
-    
-    to_upgrade = set(branches_to_upgrade)
-    upgraded = set()
-    
+    new_branch   = n_br                          # = len(BOrd)
+
+    # Offspring: cylinders whose parent is an above-cut trunk cylinder,
+    # excluding the above-cut trunk cylinders themselves (each is the CPar
+    # child of the trunk cylinder below it).
+    above = set(cyls_above)
+    offspring_cyls = {c for c in range(len(CPar)) if c not in above and CPar[c] in above}
+    branches_to_upgrade = {BoC[c] for c in offspring_cyls} - {trunk_branch}
+
+    # Extend branch-level arrays
+    BOrd = append(BOrd, 1);  BPar = append(BPar, trunk_branch)
+    FCB  = append(FCB, cyls_above[0])
+    vol_above = 1000 * sum(π * Rad[cyls_above]**2 * Len[cyls_above])  # m³ → litres
+    BVol = append(BVol, vol_above);  BVol[trunk_branch] -= vol_above
+    len_above = sum(Len[cyls_above])
+    BLen = append(BLen, len_above);  BLen[trunk_branch] -= len_above
+    n_branches += 1
+
+    # Reparent offspring that hung off the trunk
+    for b in branches_to_upgrade:
+        if BPar[b] == trunk_branch:
+            BPar[b] = new_branch
+            move b from BChi[trunk_branch] to BChi[new_branch]
+    BChi[trunk_branch].append(new_branch)
+
+    # Reassign cylinders
+    BoC[cyls_above] = new_branch
+    BoC_raw[cyls_above, 0] = new_branch + 1      # 1-indexed
+
+    # Cascade +1 through descendants
+    to_upgrade, done = set(branches_to_upgrade), set()
     while to_upgrade:
-        current = to_upgrade.pop()
-        if current in upgraded:
-            continue
-        
-        upgraded.add(current)
-        out['BOrd'][current] += 1
-        
-        # Add all children to upgrade queue
-        for child in new_BChi[current]:
-            if child not in upgraded:
-                to_upgrade.add(child)
-    
-    # === UPDATE BoC_raw order column with final BOrd values ===
-    if 'BoC_raw' in out and out['BoC_raw'].ndim == 2:
-        boc_raw = out['BoC_raw']
-        BOrd_final = out['BOrd']
-        
-        for cyl in range(len(boc_raw)):
-            branch_id = int(boc_raw[cyl, 0]) - 1  # Convert to 0-indexed
-            if 0 <= branch_id < len(BOrd_final):
-                boc_raw[cyl, 1] = BOrd_final[branch_id]
-        
-        out['BoC_raw'] = boc_raw
-    
+        b = to_upgrade.pop()
+        if b in done: continue
+        done.add(b);  BOrd[b] += 1
+        to_upgrade |= set(BChi[b]) - done
+
+    # Rewrite BoC_raw column 1 (order) for every cylinder from final BOrd,
+    # recompute cyl_branch_order = BOrd[BoC]; if verbose, print a summary and
+    # run verify_boc_consistency (a failure only prints a warning).
     return out
 ```
+
+BoC_raw column 2 (position within branch) is not renumbered for the cylinders moved to the new branch. `TreeData` is not recomputed.
 
 ### Data Structure Updates Summary
 
 | **Array** | **What Changes** | **Why** |
 |--|--|--|
-| **BoC** | Cylinders above cutoff → new_branch_idx | Map cylinders to new branch |
-| **BOrd** | Append order=1 for new branch; increment offspring | Reflect structural change |
-| **BPar** | Append trunk_branch as parent; reassign offspring parents | Update tree topology |
-| **FCB** | Append first cylinder of new branch | Set first cylinder for new branch |
-| **BChi** | Extend; add new branch to trunk's children; move offspring parents | Update parent-child links |
-| **BVol** | Subtract volume above cutoff from trunk; add for new branch | Correct volume accounting |
-| **BLen** | Subtract length above cutoff from trunk; add for new branch | Correct length accounting |
-| **BoC_raw** | Update branch indices and orders (if exists) | Keep MATLAB format consistent |
-| **cyl_branch_order** | Recalculate from updated BOrd[BoC] | Update derived field |
+| **BoC** (and BoC_raw col 0) | Cylinders above the cut → new branch | Map cylinders to new branch |
+| **BOrd** | Append order 1 for new branch; +1 for offspring and descendants | Reflect structural change |
+| **BPar** | Append trunk as parent; offspring of the trunk above the cut → new branch | Update tree topology |
+| **FCB** | Append first above-cut cylinder | First cylinder of new branch |
+| **BChi** | Extend; new branch added to trunk's children; offspring moved | Update parent–child links |
+| **BVol** | Volume above the cut (litres) moved from trunk to new branch | Volume accounting |
+| **BLen** | Length above the cut moved from trunk to new branch | Length accounting |
+| **BoC_raw col 1** | Rewritten from final BOrd for every cylinder | Keep MATLAB format consistent |
+| **cyl_branch_order** | Recalculated from BOrd[BoC] (derived; not saved) | Update derived field |
 
 ### Example: Order Upgrade
 
-**Before:**
+**Before** (trunk = branch 0 with ordered trunk cylinders c0–c5):
 ```
-Branch 0 (Trunk):
-  - Orders: [0, 0, 0, 0, 0, 1, 1, 1, 1]  (4 trunk cyl, 4 branch cyl)
-  - Children: [1, 2, 3]  (3 first-order branches)
-
-Branch 1 (O1 branch): Order=1, Parent=0
-  - Cylinders: 6, 7
-  
-Branch 2 (O1 branch): Order=1, Parent=0
-  - Cylinders: 8, 9
-  
-Branch 3 (O2 branch): Order=2, Parent=1
-  - Cylinders: 10, 11
+Branch 0 (trunk):  Order 0, cylinders c0 c1 c2 c3 c4 c5, children [1, 2]
+Branch 1:          Order 1, parent 0, first cylinder's CPar = c1
+Branch 2:          Order 1, parent 0, first cylinder's CPar = c4
+Branch 3:          Order 2, parent 2
 ```
 
-**Divergence detected at trunk cylinder index 3** (above-cutoff: cylinders 4, 5)
+**Cut at `cutoff_index` = 3** → `cyls_above` = c3, c4, c5. Offspring found via CPar: branch 2 only (its parent cylinder c4 is above the cut). Branch 1 attaches at c1, below the cut.
 
-**After order upgrade:**
+**After:**
 ```
-Branch 0 (Trunk below divergence):
-  - Orders: [0, 0, 0]  (only 3 cyl, truncated)
-  - Children: [4]  (new branch is now child)
-  
-Branch 4 (NEW - Trunk above divergence):
-  - Orders: [1]  (new, order 1)
-  - Cylinders: 4, 5
-  - Parent: 0
-  - Children: [1, 2]  (moved from trunk)
-  
-Branch 1 (O1 → O2): Order=2, Parent=4 (moved from 0)
-  - Cylinders: 6, 7
-  
-Branch 2 (O1 → O2): Order=2, Parent=4 (moved from 0)
-  - Cylinders: 8, 9
-  
-Branch 3 (O2 → O3): Order=3, Parent=1 (cascaded)
-  - Cylinders: 10, 11
+Branch 0 (trunk below cut):  Order 0, cylinders c0 c1 c2, children [1, 4]
+Branch 4 (NEW, trunk above): Order 1, cylinders c3 c4 c5, parent 0, children [2]
+Branch 1:                    Order 1, parent 0           (unchanged, below cut)
+Branch 2:                    Order 1 → 2, parent 0 → 4   (reparented, upgraded)
+Branch 3:                    Order 2 → 3, parent 2       (upgraded by cascade)
 ```
-
-**Cascade effect:**
-- Branches originating above divergence (1, 2) get parent reassigned and order upgraded
-- Their children (3) get order upgraded
-- Their grandchildren get order upgraded, etc.
 
 ---
 
 ## Matching T1 and T2 QSM Pairs
 
-### Single-Tree Matching
+Each tree has several QSM iterations per timepoint (different reconstruction parameters). `match_qsm_trunks(qsms_t1, qsms_t2)` tries every pair:
 
 ```python
-def match_qsm_pair(qsm_t1, qsm_t2, verbose=True):
-    """
-    Find trunk divergence and compute matching quality for a single T1×T2 pair.
-    """
-    
-    result = find_trunk_divergence(
-        qsm_t1, qsm_t2,
-        trajectory_threshold_deg=30.0,
-        spatial_distance_threshold_m=0.5,
-        direction_angle_threshold_deg=25.0,
-        verbose_debug=verbose
-    )
-    
-    return {
-        'agreement_height': result['agreement_height'],
-        'fraction_agreed': result['fraction_agreed'],
-        'cutoff_qsm1': result['cutoff_index_qsm1'],
-        'cutoff_qsm2': result['cutoff_index_qsm2'],
-        'divergence_height_t1': result['divergence_height_qsm1'],
-        'divergence_height_t2': result['divergence_height_qsm2'],
-    }
+def match_qsm_trunks(qsms_t1, qsms_t2) -> Dict:
+    best_height, best_i, best_j, best_div = -1.0, 0, 0, None
+    all_results = []
+    for i in range(len(qsms_t1)):
+        for j in range(len(qsms_t2)):
+            try:
+                div = find_trunk_divergence(qsms_t1[i], qsms_t2[j])
+            except ValueError as e:              # e.g. no trunk cylinders
+                print(f"SKIP — {e}"); continue
+            all_results.append((i, j, div['agreement_height'], div))
+            if div['agreement_height'] > best_height:      # strict: first pair wins ties
+                best_height, best_i, best_j, best_div = div['agreement_height'], i, j, div
+    all_results.sort(key=lambda r: r[2], reverse=True)   # top 5 are printed
+    return {'best_idx_t1': best_i, 'best_idx_t2': best_j,
+            'divergence': best_div, 'all_results': all_results}
 ```
 
-### Multi-Iteration Selection
-
-For each tree, multiple QSM iterations may exist (different reconstruction parameters). Select the best T1×T2 pair:
-
-```python
-def find_best_trunk_match(qsm_t1_list, qsm_t2_list):
-    """
-    Compare all T1×T2 pairs; return the pair with trunks agreeing to greatest height.
-    
-    Args:
-        qsm_t1_list: List of QSM dicts for T1 (different iterations)
-        qsm_t2_list: List of QSM dicts for T2
-    
-    Returns:
-        (best_t1_idx, best_t2_idx, agreement_height, match_result)
-    """
-    
-    best_agreement = 0
-    best_pair = None
-    best_result = None
-    
-    for i, qsm_t1 in enumerate(qsm_t1_list):
-        for j, qsm_t2 in enumerate(qsm_t2_list):
-            result = find_trunk_divergence(qsm_t1, qsm_t2)
-            
-            if result['agreement_height'] > best_agreement:
-                best_agreement = result['agreement_height']
-                best_pair = (i, j)
-                best_result = result
-    
-    return best_pair[0], best_pair[1], best_agreement, best_result
-```
+The best pair is **always** used, however low its agreement: there is no minimum-agreement threshold and no pair is rejected. The ranking uses `agreement_height` in metres, not `fraction_agreed`.
 
 ---
 
 ## Quality Metrics
 
-### Agreement Fraction
+### Agreement Height and Fraction
 ```python
-fraction_agreed = agreement_height / min(total_height_T1, total_height_T2)
+agreement_height = cut_z - z_lo            # or shared_range if no divergence
+fraction_agreed  = agreement_height / shared_range
 ```
 
-**Interpretation:**
-- 1.0 = perfect agreement (no divergence detected)
-- 0.9 = 90% agreement (divergence at 90% height, rare)
-- 0.5 = 50% agreement (trunks clearly split halfway up)
-- 0.1 = 10% agreement (diverged near base, likely wrong pair or reconstruction error)
+- 1.0: no divergence found over the shared height range (no split).
+- 0.5: the trunks diverge halfway up the shared range.
+- Near 0: divergence close to the shared base, which suggests a poor reconstruction or a poor pair.
+
+Both are measured over the **shared** range only. A trunk that agrees over the whole shared range scores 1.0 even if the taller trunk continues well above it.
 
 ### Height Offset at Divergence
 ```python
-height_offset = abs(divergence_height_qsm1 - divergence_height_qsm2)
+height_offset_at_divergence = abs(divergence_height_qsm1 - divergence_height_qsm2)
 ```
-
-**Use case:** Detecting "same tree, different height" scenarios:
-- height_offset ≈ 0 → both QSMs detected divergence at same height (reliable)
-- height_offset > 2m → one QSM detected divergence much higher (possible mismatch)
+Both trunks are cut at the boundary nearest the same height, so this is only the rounding to cylinder boundaries: up to about one cylinder length.
 
 ---
 
@@ -675,96 +357,92 @@ height_offset = abs(divergence_height_qsm1 - divergence_height_qsm2)
 
 ### Case 1: Fully Congruent Trunks
 ```
-Tier 1 result: No spatial/angle divergence → cutoff_idx = -1
-Tier 2 result: No sharp fork → cutoff_idx = -1
-Final result: NO ORDER UPGRADE APPLIED
+Divergence check: no divergence → -1
+Result: agreement_height = shared_range, fraction_agreed = 1.0,
+        cutoff indices -1 → NO ORDER UPGRADE
 ```
-Trunks are considered identical; no branch order changes.
+The .mat files are still saved, with their structure unchanged.
 
 ### Case 2: Different Heights, Same Shape
 ```
-T1 trunk: 0–20m
-T2 trunk: 0–22m (same base, but taller)
+T1 trunk: 0–20 m
+T2 trunk: 0–22 m (same base, taller)
+```
+Only 0–20 m is compared. If the trunks agree there, there is no split, and T2's top 2 m keeps order 0.
 
-Both may show agreement to 20m, then divergence above.
-Height offset at divergence: ≈ 0 → trustworthy divergence point
+### Case 3: Same Height, Different Position
 ```
+T1 trunk: 0–20 m at (x, y) = (0, 0)
+T2 trunk: 0–20 m at (x, y) = (1, 1)   (≈1.4 m apart)
+```
+The directions agree, so the angle check passes. The spatial check flags divergence at the first grid point more than 0.2 m above the lowest first-order branch, which gives a low agreement height.
 
-### Case 3: Same-Height-Different-Position
-```
-T1 trunk: 0–20m at (x, y) = (0, 0)
-T2 trunk: 0–20m at (x, y) = (1, 1) (translated)
-
-Height offset: 0
-But spatial distance > 0.5m throughout
-→ Tier 1 flags divergence early (spatial check)
-```
-
-### Case 4: Wrong Pair (Different Trees)
-```
-Tier 1: Spatial+angle divergence near base (cutoff ≈ 0.1)
-Tier 2: Sharp fork at low height
-Result: Very low agreement fraction (<0.3)
-→ Excluded by matching algorithm (user sets threshold)
-```
+### Case 4: Trunks That Don't Overlap in Height
+If `shared_range` ≤ 0, there is no split and the agreement height is 0. If every pair for a tree fails (for example, no trunk cylinders), the tree fails and the batch run reports it and continues.
 
 ---
 
 ## Output and Verification
 
 ### Saved Files
-After trunk matching and order upgrading:
+`save_matched_qsms` writes:
 ```
-QSM.mat (modified):
-  ✓ BoC updated: cylinders above divergence in new branch
-  ✓ BOrd updated: new branch order 1, offspring cascaded
-  ✓ BPar updated: new branch parent is trunk, offspring parents updated
-  ✓ BChi updated: new branch in trunk's children, offspring reassigned
-  ✓ BVol/BLen updated: volume/length recalculated
-  ✓ BoC_raw updated (if exists): consistent with new structure
+OUTPUT_DIR/
+├── best_matches_master/
+│   ├── <T1 stem>_trunk_matched.mat     (the only copy of each matched file)
+│   └── <T2 stem>_trunk_matched.mat
+└── tree_<id>/
+    └── metadata.txt                    (tree ID, agreement height, fraction agreed,
+                                         total trunk heights, cutoff indices,
+                                         original/output filenames and source paths)
+```
+The .mat files are written by `qsm_loader.save_treeqsm`. It starts from the original file, so every original variable is kept. It then overwrites the modified arrays, converted back to MATLAB 1-indexing: `BoC` (from BoC_raw), `BOrd`, `BPar`, `BChi`, `FCB`, `BVol`, `BLen`, `CPar`, `Sta`, `Axe`, `Rad`, `Len`. Files are saved **compressed** (`do_compression=True`).
+
+With `--skip-done`, `run_batch_matching.py` skips a tree if `best_matches_master/` already contains a `*_trunk_matched.mat` for that tree ID.
+
+### Verification
+When `verbose=True` (which `process_tree_matching` passes), `upgrade_orders_above_cutoff` calls `verify_boc_consistency(qsm, verbose=True)`. That function checks that:
+- every `BoC` value is a valid branch index,
+- `BoC_raw` column 0 matches `BoC + 1`, and
+- each branch has one order in `BoC_raw` column 1, equal to `BOrd`.
+
+A failure prints a warning but does not stop the run.
+
+---
+
+## Command-Line Use
+
+```bash
+# Batch (normal use): one folder with both timepoints, or T1 folder then T2 folder
+python3 run_batch_matching.py /path/to/2016_qsms /path/to/2022_qsms -o /path/to/output
+#   --year-t1    year in T1 filenames (default None = files with no year: the 2016 files)
+#   --year-t2    year in T2 filenames (default 2022)
+#   -o           output folder (default <first input folder>/match_results)
+#   --trees      only these tree IDs (default: all IDs found in the (T1) folder)
+#   --skip-done  skip trees already in best_matches_master/
+
+# Single tree, one folder holding both timepoints
+python3 run_trunk_matching.py 8a /path/to/qsms -o /path/to/output
+#   --year-t1 / --year-t2 as above; -o defaults to the input folder
 ```
 
-### Verification Checklist
-```python
-def verify_trunk_upgrade(qsm_before, qsm_after):
-    """Verify order upgrade was applied correctly."""
-    
-    # 1. Check BoC consistency
-    assert verify_boc_consistency(qsm_after)
-    
-    # 2. Check number of branches increased
-    assert len(qsm_after['BOrd']) == len(qsm_before['BOrd']) + 1
-    
-    # 3. Check new branch properties
-    new_branch_order = qsm_after['BOrd'][-1]
-    assert new_branch_order == 1
-    
-    # 4. Check parent relationships maintained
-    for i in range(len(qsm_after['BPar'])):
-        parent = qsm_after['BPar'][i]
-        assert parent < len(qsm_after['BOrd'])
-    
-    # 5. Check cascaded upgrades
-    for branch_idx in upgraded_indices:
-        assert qsm_after['BOrd'][branch_idx] == qsm_before['BOrd'][branch_idx] + 1
-```
+Files are assigned to a timepoint by the year `qsm_loader.parse_filename` reads from the filename. The 2016 filenames contain no year, so leave `--year-t1` unset. `--year-t1 2016` finds no T1 files.
 
 ---
 
 ## Key Design Principles
 
-1. **Two-Tier Robustness:** Tier 1 (spatial+angle) is primary and reliable; Tier 2 (forks) catches extreme cases
-2. **Height-Aware Thresholds:** Apply different checks above/below first branching point
-3. **Fractional Height Invariance:** Comparison independent of absolute tree height or base position
-4. **Topological Consistency:** Cascade order upgrades through entire subtree
-5. **Volume/Length Accounting:** Recalculate metrics after structural changes
-6. **MATLAB Format Compatibility:** Keep BoC_raw synchronized if present
+1. **Same-height comparison:** the scans are co-registered, so the trunks are compared, and cut, at the same absolute heights.
+2. **Direction and distance check:** divergence is the first height where the trunk directions differ by more than 25° or (above the lowest first-order branch) the centres are more than 0.5 m apart.
+3. **Height-aware distance check:** the distance check is not used near the base, below the lowest first-order branch plus 0.2 m.
+4. **Topological consistency:** the order upgrade cascades through the whole subtree above the cut.
+5. **Volume/length accounting:** the trunk's volume (litres) and length above the cut move to the new branch.
+6. **MATLAB format compatibility:** BoC_raw is kept in sync, and files are saved with the original variables, 1-indexed and compressed.
 
 ---
 
 ## References
 
 - TreeQSM v2.0 output format documentation
-- Branch order definitions: O0=trunk, O1+ = branches and sub-branches
-- Divergence detection: Two-tier system combining spatial proximity and directional alignment
-
+- Branch order definitions: O0 = trunk, O1+ = branches and sub-branches
+- Shared loader and filename parsing: `../qsm_loader.py`

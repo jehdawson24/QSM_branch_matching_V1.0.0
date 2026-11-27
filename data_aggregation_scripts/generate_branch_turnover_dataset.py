@@ -20,7 +20,12 @@ Usage:
         [--pointcloud-t1-dir /path/to/2016_pointclouds] \
         --mat-dir /path/to/trunk_matching_output \
         --branch-match-dir /path/to/branch_match_results \
+        [--year-t1 YEAR] [--year-t2 2022] \
         [--output dataset.csv] [--excluded excluded.csv]
+
+--year-t1 / --year-t2 must be the years in the QSM filenames, as given to
+trunk matching: they name the branch-matching folders
+(wytham_<id>_<year_t1>_<year_t2>, with 'None' when T1 has no year).
 
 All volumes are in litres (TreeQSM BVol units).
 """
@@ -293,7 +298,8 @@ def load_branch_summary(mat_path: str) -> Optional[dict]:
     }
 
 
-def find_mat_files(tree_id: str, mat_dir: str) -> Tuple[Optional[str], Optional[str]]:
+def find_mat_files(tree_id: str, mat_dir: str,
+                   year_t2: str = '2022') -> Tuple[Optional[str], Optional[str]]:
     """
     Find the T1 and T2 trunk-matched .mat files for a given tree_id.
 
@@ -302,8 +308,8 @@ def find_mat_files(tree_id: str, mat_dir: str) -> Tuple[Optional[str], Optional[
     are stored in mat_dir/best_matches_master/.
 
     Older runs (e.g. whole_dataset_run_3) also kept a copy of both files in
-    tree_<id>/; those are used if present. There, T2 is the file with '2022'
-    in its name and T1 the other one.
+    tree_<id>/; those are used if present. There, T2 is the file with
+    year_t2 (default '2022') in its name and T1 the other one.
     """
     tree_folder = os.path.join(mat_dir, f'tree_{tree_id}')
     if not os.path.isdir(tree_folder):
@@ -315,7 +321,7 @@ def find_mat_files(tree_id: str, mat_dir: str) -> Tuple[Optional[str], Optional[
     for fname in os.listdir(tree_folder):
         if not fname.endswith('.mat'):
             continue
-        if '2022' in fname:
+        if year_t2 in fname:
             t2_path = os.path.join(tree_folder, fname)
         else:
             t1_path = os.path.join(tree_folder, fname)
@@ -334,13 +340,17 @@ def find_mat_files(tree_id: str, mat_dir: str) -> Tuple[Optional[str], Optional[
     return paths[0], paths[1]
 
 
-def find_branch_match_folder(tree_id: str, branch_match_dir: str) -> Optional[str]:
+def find_branch_match_folder(tree_id: str, branch_match_dir: str,
+                             year_t1: Optional[str] = None,
+                             year_t2: str = '2022') -> Optional[str]:
     """
     Find the branch match output subfolder for a tree_id.
 
-    Subfolder naming: wytham_{tree_id}_None_2022
+    Subfolder naming: wytham_{tree_id}_{year_t1}_{year_t2}, as written by
+    run_matching_pipeline.py (year_t1 None -> 'None'; by default
+    wytham_{tree_id}_None_2022).
     """
-    folder_name = f'wytham_{tree_id}_None_2022'
+    folder_name = f'wytham_{tree_id}_{year_t1}_{year_t2}'
     folder_path = os.path.join(branch_match_dir, folder_name)
     if os.path.isdir(folder_path):
         return folder_path
@@ -424,11 +434,12 @@ def parse_branch_matches(folder_path: str) -> dict:
     return result
 
 
-def find_txt_files(tree_id: str, branch_match_dir: str) -> list[str]:
+def find_txt_files(tree_id: str, branch_match_dir: str,
+                   year_t1: Optional[str] = None, year_t2: str = '2022') -> list[str]:
     """
     Find .txt point cloud files for a tree in its branch match output folder.
     """
-    folder = find_branch_match_folder(tree_id, branch_match_dir)
+    folder = find_branch_match_folder(tree_id, branch_match_dir, year_t1, year_t2)
     if folder is None:
         return []
 
@@ -446,7 +457,8 @@ def find_txt_files(tree_id: str, branch_match_dir: str) -> list[str]:
 def process_tree(tree_id: str, census_row: dict,
                  mat_dir: str, branch_match_dir: str, census_2021_lookup: dict = None,
                  pointcloud_2021_index: dict = None,
-                 pointcloud_t1_index: dict = None) -> dict:
+                 pointcloud_t1_index: dict = None,
+                 year_t1: Optional[str] = None, year_t2: str = '2022') -> dict:
     """
     Build a complete output row for one tree by pulling from all data sources.
     """
@@ -500,7 +512,7 @@ def process_tree(tree_id: str, census_row: dict,
     if pointcloud_t1_index:
         txt_files = pointcloud_t1_index.get(tree_id, [])
     else:
-        txt_files = find_txt_files(tree_id, branch_match_dir)
+        txt_files = find_txt_files(tree_id, branch_match_dir, year_t1, year_t2)
     if txt_files:
         height = calculate_height(txt_files)
         out['height'] = height if height is not None else ''
@@ -533,7 +545,7 @@ def process_tree(tree_id: str, census_row: dict,
         out['height_change'] = ''
 
     # --- Volumes and branch counts from the trunk-matched .mat files ---
-    t1_mat, t2_mat = find_mat_files(tree_id, mat_dir)
+    t1_mat, t2_mat = find_mat_files(tree_id, mat_dir, year_t2)
 
     # T1
     if t1_mat:
@@ -572,7 +584,7 @@ def process_tree(tree_id: str, census_row: dict,
         warnings.append('T2 .mat file: not found')
 
     # --- Branch matching (lost / gained) ---
-    bm_folder = find_branch_match_folder(tree_id, branch_match_dir)
+    bm_folder = find_branch_match_folder(tree_id, branch_match_dir, year_t1, year_t2)
     if bm_folder:
         bm = parse_branch_matches(bm_folder)
         out.update(bm)
@@ -603,9 +615,17 @@ def main():
                              '(wytham_winter_<id>.txt) used for tree height. If omitted, .txt '
                              'files are looked for in each tree\'s branch-matching output folder.')
     parser.add_argument('--mat-dir', required=True,
-                        help='Directory with tree_* subfolders containing trunk-matched .mat files')
+                        help='Trunk-matching output folder: tree_<id>/metadata.txt names the '
+                             'selected files, which are read from best_matches_master/')
     parser.add_argument('--branch-match-dir', required=True,
                         help='Directory with branch match output subfolders')
+    parser.add_argument('--year-t1', default=None,
+                        help='Year in the T1 QSM filenames, as given to trunk matching '
+                             '(default: none, i.e. no year in the name)')
+    parser.add_argument('--year-t2', default='2022',
+                        help='Year in the T2 QSM filenames, as given to trunk matching '
+                             '(default: %(default)s). Used to find the '
+                             'wytham_<id>_<year_t1>_<year_t2> branch-matching folders')
     parser.add_argument('--trees', nargs='+', default=None,
                         help='Only include these tree IDs (default: every tree in the census)')
     parser.add_argument('--output', default='branch_turnover_dataset.csv',
@@ -620,6 +640,7 @@ def main():
     print(f'Census file:       {args.census}')
     print(f'Mat directory:     {args.mat_dir}')
     print(f'Branch match dir:  {args.branch_match_dir}')
+    print(f'Years (T1, T2):    {args.year_t1}, {args.year_t2}')
     print(f'Output:            {args.output}')
     print(f'Excluded list:     {args.excluded}')
     print('=' * 70)
@@ -675,6 +696,8 @@ def main():
             census_2021_lookup=census_2021_lookup,
             pointcloud_2021_index=pointcloud_2021_index,
             pointcloud_t1_index=pointcloud_t1_index,
+            year_t1=args.year_t1,
+            year_t2=args.year_t2,
         )
         included_rows.append(out_row)
 

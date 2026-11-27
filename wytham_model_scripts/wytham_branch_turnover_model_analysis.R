@@ -169,9 +169,12 @@ print(summary(m8))
 
 # ── 4. PREDICT BTR FOR THE 18 ha CENSUS ──────────────────────────────────────
 #
-# Predictions are population-level (re_formula = NA): the 18 ha quadrats are
-# not the quadrats the model was fitted on, and species enters only through
-# the population-level intercept, so every tree is predicted from its DBH.
+# Predictions are population-level (re_formula = NA): both random effects
+# (species and quadrat) are left out, so each tree's predicted BTR depends on
+# its DBH alone. Differences between species in these predictions (figure 02,
+# 18 ha panel, and the maps) therefore come only from differences in their
+# DBH, not from the species intercepts the model estimated. The species
+# curves in figures 04, 05, 07 and 08 do include the species intercepts.
 
 # 18 ha census, restricted to the species the model was fitted on.
 # Census DBH is in mm; convert to cm to match the model.

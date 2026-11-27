@@ -14,6 +14,16 @@ Usage (CLI):
     python3 batch_processor.py dual        --folder-t1 /path/t1 --folder-t2 /path/t2
 
     (Running without arguments launches the interactive menu.)
+
+    'train' asks for the folder of .mat files interactively (it has no
+    --folder option). 'interactive' and 'dual' let you choose one tree or
+    'all' from a numbered list.
+
+Output: <original name>_codominant_adjusted.mat, saved next to each original,
+written only when an adjustment is made. Trees/iterations with no candidates,
+a declined choice, or no fuzzy match get no adjusted file, so a folder for the
+rest of the pipeline needs the adjusted file where one exists and the original
+otherwise.
 """
 
 import os

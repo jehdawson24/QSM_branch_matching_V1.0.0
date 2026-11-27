@@ -4,20 +4,27 @@ Co-dominant stem detection & order-adjustment for TreeQSM output.
 
 This module detects first-order branches that are co-dominant with the trunk
 and — when approved — decrements the order of that branch and its descendants
-by 1.
+by 1. The chosen branch therefore becomes a second order-0 stem alongside the
+original trunk, which is left unchanged.
 
 All data is loaded via qsm_loader.load_treeqsm() which returns 0-indexed,
 standardised dictionaries.  Saving uses qsm_loader.save_treeqsm() so the
 format-preservation / dtype-coercion logic lives in one place.
 
+An adjusted file (<original name>_codominant_adjusted.mat, saved next to the
+original) is written ONLY when an adjustment is made. Nothing is written for
+a tree or iteration with no candidates, a declined choice, or (in batch and
+dual-timepoint modes) no fuzzy match to the reference branch.
+
 Sections:
   1) Imports & helpers
-  2) Computing heights, diameters and matching first-order -> trunk cylinder
-  3) Finding candidate co-dominant stems
-  4) Branch matching helpers (within- and across-timepoint)
-  5) Apply order change via BChi traversal
-  6) Interactive / batch / automated / dual-timepoint drivers
-  7) Training mode (learn decision boundaries from manual selections)
+  2) Locate first-order branches and compute metrics (compute_candidates)
+  3) Filter candidate list (filter_candidates)
+  4) Validate BPar/BChi consistency
+  5) Fuzzy branch matching helpers (within- and across-timepoint)
+  6) Apply order change via BChi traversal
+  7) Interactive / batch / automated / dual-timepoint drivers
+  8) Training mode (collect labelled examples; build the classifier)
 """
 
 # ---------------------------------------------------------------------------
@@ -59,6 +66,11 @@ def compute_candidates(qsm):
     Returns:
         List of candidate dicts, each containing branch_index (0-based),
         first_cyl_index, heights, diameters, proportion, volumes, etc.
+
+    Units: heights and diameters are in metres. Volumes come straight from
+    TreeQSM (BVol, TreeData) and are in LITRES, despite the '_m3' in the
+    key names 'branch_volume_m3', 'total_tree_volume_m3' and
+    'total_trunk_volume_m3'. branch_volume_ratio is unitless.
     """
     Sta  = qsm['Sta']                          # (n_cyl, 3)
     Rad  = qsm['Rad']                          # (n_cyl,)
@@ -109,10 +121,10 @@ def compute_candidates(qsm):
 
         proportion = diam_first / diam_trunk if diam_trunk != 0 else math.nan
 
-        # Branch volume from BVol
+        # Branch volume from BVol (litres)
         branch_volume = float(BVol[bi]) if BVol is not None else math.nan
 
-        # TreeData: [0] = total tree volume, [1] = trunk volume
+        # TreeData: [0] = total tree volume, [1] = trunk volume (litres)
         total_tree_volume = float(TreeData[0]) if TreeData.size > 0 else math.nan
         total_trunk_volume = float(TreeData[1]) if TreeData.size > 1 else math.nan
         branch_volume_ratio = branch_volume / total_tree_volume if total_tree_volume != 0 else math.nan
@@ -405,10 +417,10 @@ def _print_candidates(filtered):
         print(f"  Diameter (first cyl):    {fmt(c['diam_first_m'])} m")
         print(f"  Diameter (trunk cyl):    {fmt(c['diam_trunk_m'])} m")
         print(f"  Proportion (first/trunk):{fmt(c['proportion'])}")
-        print(f"  Branch volume (m³):      {fmt(c['branch_volume_m3'])}")
-        print(f"  Total tree volume (m³):  {fmt(c['total_tree_volume_m3'])}")
+        print(f"  Branch volume (L):       {fmt(c['branch_volume_m3'])}")
+        print(f"  Total tree volume (L):   {fmt(c['total_tree_volume_m3'])}")
         print(f"  Branch/tree vol ratio:   {fmt(c['branch_volume_ratio'])}")
-        print(f"  Trunk volume (m³):       {fmt(c['total_trunk_volume_m3'])}")
+        print(f"  Trunk volume (L):        {fmt(c['total_trunk_volume_m3'])}")
 
 
 def _select_branch_interactive(filtered):
@@ -762,7 +774,13 @@ def run_batch_dual_timepoint_interactive(tree_id, folder_path_t1, folder_path_t2
 # ---------------------------------------------------------------------------
 
 def train_classifier(training_data_file='codominant_training_data.json'):
-    """Interactive training: collect metrics from manually-selected branches."""
+    """Interactive training: collect metrics from manually-selected branches.
+
+    Asks for a folder of .mat files, then for each file shows the filtered
+    candidates and asks for one branch index to record as a positive
+    example, 'neg' to record every candidate in the file as a negative
+    example, or 'none' to skip the file. Appends to *training_data_file*.
+    """
     import json
 
     if os.path.exists(training_data_file):
@@ -806,7 +824,8 @@ def train_classifier(training_data_file='codominant_training_data.json'):
                 print(f"  Branch {c['branch_index']}: proportion={fmt(c['proportion'])}, "
                       f"vol_ratio={fmt(c['branch_volume_ratio'])}")
 
-            sel = input("\nEnter branch index for POSITIVE, 'neg' to skip, 'none' to skip file: ").strip()
+            sel = input("\nEnter branch index to record as POSITIVE, 'neg' to record ALL "
+                        "candidates in this file as NEGATIVE, or 'none' to skip the file: ").strip()
 
             if sel.lower() == 'none':
                 continue
@@ -850,6 +869,15 @@ def train_classifier(training_data_file='codominant_training_data.json'):
 
 def create_classifier_from_training(training_data_file='codominant_training_data.json'):
     """Create an automatic decision function from training data.
+
+    Only the POSITIVE examples are used: the thresholds are the 10th
+    percentiles of their 'proportion' and 'branch_volume_ratio' (0.7 and
+    0.04 if no valid values). Negative examples are stored in the training
+    file but are not used by this classifier.
+
+    The classifier returns the first candidate meeting both thresholds, or
+    otherwise the candidate with the highest proportion, so it returns None
+    only when the candidate list is empty.
 
     Returns a callable: decision_function(filtered_candidates) -> branch_index or None.
     """

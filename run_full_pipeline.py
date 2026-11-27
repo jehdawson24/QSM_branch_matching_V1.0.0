@@ -27,16 +27,22 @@ Usage:
 
 Output (under output_dir in the configuration):
     1_trunk_matching/       tree_<id>/ folders and best_matches_master/
-    2_branch_matching/      wytham_<id>_None_<year>/ folders: match JSON/CSV,
-                            marked .mat and .ply files
+    2_branch_matching/      wytham_<id>_<year_t1>_<year_t2>/ folders (by default
+                            wytham_<id>_None_2022/): match JSON/CSV, marked
+                            .mat and .ply files
     3_dataset/              branch_turnover_dataset.csv and
                             branch_turnover_excluded_trees.csv
     logs/                   full console output of each run, and a copy of
                             the configuration used
 
+The 'trees' setting limits the trunk and dataset steps. The branch step always
+processes every pair in 1_trunk_matching/best_matches_master/, and
+'skip_done' applies to the trunk step only.
+
 Co-dominant stem adjustment (co_dominant_stem_scripts/) is interactive, so it
 is not run here. To include it, run it first and point qsm_dir_t1 / qsm_dir_t2
-at folders that contain only the adjusted files (see README.md).
+at folders holding, for each QSM, the *_codominant_adjusted.mat file where one
+was made and the original file otherwise (see README.md).
 """
 
 import argparse
@@ -77,7 +83,8 @@ def read_config(path):
     return {
         'qsm_dir_t1':        get('inputs', 'qsm_dir_t1'),
         'qsm_dir_t2':        get('inputs', 'qsm_dir_t2'),
-        'year_t2':           get('inputs', 'year_t2', '2022'),
+        'year_t1':           get('inputs', 'year_t1'),
+        'year_t2':           get('inputs', 'year_t2') or '2022',
         'census_t1_xlsx':    get('inputs', 'census_t1_xlsx'),
         'census_t2_xlsx':    get('inputs', 'census_t2_xlsx'),
         'pointcloud_dir_t1': get('inputs', 'pointcloud_dir_t1'),
@@ -178,6 +185,8 @@ def build_commands(cfg, steps):
         if cfg['qsm_dir_t2']:
             cmd.append(str(Path(cfg['qsm_dir_t2']).expanduser()))
         cmd += ['-o', str(d['trunk']), '--year-t2', cfg['year_t2']]
+        if cfg['year_t1']:
+            cmd += ['--year-t1', cfg['year_t1']]
         if cfg['trees']:
             cmd += ['--trees'] + cfg['trees'].replace(',', ' ').split()
         if as_bool(cfg['skip_done']):
@@ -203,7 +212,10 @@ def build_commands(cfg, steps):
                '--mat-dir', str(d['trunk']),
                '--branch-match-dir', str(d['branch']),
                '--output', str(d['dataset'] / 'branch_turnover_dataset.csv'),
-               '--excluded', str(d['dataset'] / 'branch_turnover_excluded_trees.csv')]
+               '--excluded', str(d['dataset'] / 'branch_turnover_excluded_trees.csv'),
+               '--year-t2', cfg['year_t2']]
+        if cfg['year_t1']:
+            cmd += ['--year-t1', cfg['year_t1']]
         if cfg['pointcloud_dir_t1']:
             cmd += ['--pointcloud-t1-dir', str(Path(cfg['pointcloud_dir_t1']).expanduser())]
         if cfg['trees']:

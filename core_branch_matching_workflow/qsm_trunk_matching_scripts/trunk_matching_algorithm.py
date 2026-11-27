@@ -7,12 +7,14 @@ the point where the trunks diverge.
 
 Pipeline:
     1. Load all QSM iterations for T1 and T2, grouped by tree ID.
-    2. For every T1×T2 pair, find the height up to which the trunks agree
-       (spatial distance + axis direction thresholds).
+    2. For every T1×T2 pair, compare the two trunk centre-lines at the same
+       absolute heights and find the height up to which they agree
+       (direction and spatial distance thresholds).
     3. Pick the pair whose trunks agree to the greatest height.
-    4. Above the divergence point, upgrade remaining order-0 cylinders to
-       order 1 and cascade +1 to all their offspring via BChi.
-    5. Save the modified .mat files.
+    4. Cut both trunks at that height. Above the cut, move the order-0
+       cylinders into a new order-1 branch and cascade +1 to all their
+       offspring via BChi.
+    5. Save the modified .mat files (compressed) to best_matches_master/.
 
 Author: Adapted for TreeQSM v2.0 output format
 Date: March 2026
@@ -27,8 +29,6 @@ import numpy as np
 from copy import deepcopy
 from pathlib import Path
 from typing import List, Tuple, Dict, Optional
-from scipy.spatial.distance import directed_hausdorff
-from scipy.optimize import linear_sum_assignment
 
 # Import shared loader
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -138,52 +138,6 @@ def extract_trunk_structure(qsm: Dict) -> Dict:
 
 
 # ============================================================================
-# BRANCHING POINT DETECTION
-# ============================================================================
-
-def get_first_order_branch_attachment_points(qsm: Dict) -> List[int]:
-    """
-    Find cylinder indices where first-order branches (BOrd==1) attach to the trunk.
-    
-    For each first-order branch, find the cylinder in the trunk (BOrd==0) where
-    the branch begins. These are the natural decision points for trunk divergence.
-    
-    Args:
-        qsm: QSM dict
-    
-    Returns:
-        List of trunk cylinder indices where first-order branches attach
-    """
-    BOrd = qsm['BOrd']
-    BPar = qsm['BPar']
-    BoC = qsm['BoC']  # 0-indexed
-    
-    attachment_points = []
-    
-    # For each first-order branch
-    fo_indices = np.where(BOrd == 1)[0]
-    for fo_idx in fo_indices:
-        # Parent of this first-order branch should be a trunk cylinder (BOrd==0)
-        parent_idx = int(BPar[fo_idx])
-        if 0 <= parent_idx < len(BOrd) and BOrd[parent_idx] == 0:
-            # Find the first cylinder of this first-order branch
-            fo_cyl_indices = np.where((BoC == fo_idx))[0]
-            if len(fo_cyl_indices) > 0:
-                # The attachment point is the parent trunk cylinder
-                attachment_points.append(parent_idx)
-    
-    # Remove duplicates and sort by height
-    attachment_points = list(set(attachment_points))
-    
-    if len(attachment_points) > 0:
-        # Sort by height (z-coordinate of cylinder centers)
-        Sta = qsm['Sta']
-        attachment_points.sort(key=lambda cyl_idx: Sta[int(np.where(BoC == cyl_idx)[0][0]), 2] if len(np.where(BoC == cyl_idx)[0]) > 0 else -np.inf)
-    
-    return attachment_points
-
-
-# ============================================================================
 # DIVERGENCE DETECTION: SPATIAL + ANGLE CONGRUENCE
 # ============================================================================
 
@@ -192,19 +146,25 @@ def detect_spatial_angle_divergence(interp1: np.ndarray, interp2: np.ndarray,
                                     spatial_distance_threshold_m: float = 0.5,
                                     direction_angle_threshold_deg: float = 25.0) -> int:
     """
-    Detect trunk divergence by checking angle AND spatial proximity (after first-order branches).
-    
+    Detect trunk divergence by checking direction (everywhere) and spatial
+    proximity (only above the lowest first-order branch).
+
     Algorithm:
-    1. Find the height of the first first-order branch (BOrd==1) attachment point
-    2. Before that height: only angle check (to catch divergence at/near branching)
-    3. After that height: both angle AND spatial checks (to catch major divergence)
-    
+    1. Find the lowest first-order branch (BOrd==1) base height, Sta[FCB[b], 2],
+       in each QSM and take the lower of the two.
+    2. Up to 0.2 m above that height: only the angle check.
+    3. More than 0.2 m above it: both the angle AND the spatial check.
+       If neither QSM has a first-order branch, the spatial check starts
+       after 30% of the grid points instead.
+    The first point checked is index 1 and the last is len - 3.
+
     This prevents the algorithm from:
     - Detecting false divergences at the complex base (roots, buttressing)
     - Confusing different trunk paths once the tree structure is established
-    
+
     Args:
-        interp1, interp2: Interpolated trunk center arrays (shape: n_points x 3)
+        interp1, interp2: Trunk centre-lines sampled at the same absolute
+                          heights (shape: n_points x 3)
         qsm1, qsm2: QSM dicts (to extract first-order branch heights)
         spatial_distance_threshold_m: Max 3D distance between cylinder centers (in meters)
                                       Default 0.5m (50cm) allows for sag and growth differences
@@ -236,7 +196,8 @@ def detect_spatial_angle_divergence(interp1: np.ndarray, interp2: np.ndarray,
     if first_order_heights:
         first_branch_height = min(first_order_heights)
     else:
-        # No first-order branches found; use 20% of trunk height as fallback
+        # No first-order branches found; the spatial check falls back to
+        # starting after 30% of the grid points (see below)
         first_branch_height = None
     
     # Walk up the trunk and apply checks based on height
@@ -247,7 +208,7 @@ def detect_spatial_angle_divergence(interp1: np.ndarray, interp2: np.ndarray,
         p1_next = interp1[i + 1]
         p2_next = interp2[i + 1]
         
-        # Estimate current height (fractional position)
+        # Fraction of the way along the grid (used only by the 30% fallback)
         current_frac = i / len(interp1)
         
         # --- ANGLE CHECK: Always active (catches divergence at branching and beyond) ---
@@ -272,8 +233,8 @@ def detect_spatial_angle_divergence(interp1: np.ndarray, interp2: np.ndarray,
         
         # --- SPATIAL CHECK: (only after first-order branches established) ---
         # Apply spatial check if:
-        # 1. We have first-order branch height info AND we're past it (frac > 0.2 estimated)
-        # 2. OR we're far enough up trunk without first-order branch info (frac > 0.3)
+        # 1. We have a first-order branch height AND we're more than 0.2 m above it
+        # 2. OR there is no first-order branch and we're past 30% of the grid points
         apply_spatial_check = False
         if first_branch_height is not None:
             # We have real first-order branch data
@@ -295,113 +256,10 @@ def detect_spatial_angle_divergence(interp1: np.ndarray, interp2: np.ndarray,
 
 
 # ============================================================================
-# FORK DETECTION (FALLBACK)
-# ============================================================================
-
-
-def detect_fork_divergence(interp1: np.ndarray, interp2: np.ndarray,
-                          direction_divergence_threshold_deg: float = 60.0,
-                          confirmation_threshold_deg: float = 45.0) -> int:
-    """
-    Detect fork points by identifying where T1 and T2 diverge into different paths.
-    
-    Algorithm:
-    1. Walk up both trunks comparing direction vectors between consecutive points
-    2. When a cylinder shows T1 and T2 going in very different directions (>60°):
-       - This is cylinder k+1 (potential fork)
-    3. Confirm by checking cylinder k+2:
-       - If T1 continues in its direction AND T2 continues in its direction (>45°)
-       - AND they're still divergent from each other
-       - Then it's confirmed as a fork
-    4. Cut at cylinder k (the last agreed-upon cylinder before divergence)
-    
-    Args:
-        interp1: Interpolated T1 trunk centers (N, 3)
-        interp2: Interpolated T2 trunk centers (N, 3)
-        direction_divergence_threshold_deg: Angle (degrees) between T1 and T2 directions
-                                           to trigger fork detection (~60°)
-        confirmation_threshold_deg: Angle (degrees) to confirm direction continues
-                                   consistently (~45°)
-    
-    Returns:
-        int — index k where trunk should be cut (before the fork divergence)
-              or -1 if no fork detected
-    """
-    if len(interp1) < 4 or len(interp2) < 4:
-        return -1
-    
-    divergence_threshold_rad = np.deg2rad(direction_divergence_threshold_deg)
-    confirmation_threshold_rad = np.deg2rad(confirmation_threshold_deg)
-    
-    # Walk through cylinders, looking for divergence at k+1 confirmed by k+2
-    for k in range(len(interp1) - 2):
-        # Direction at cylinder k+1
-        vec1_k1 = interp1[k + 1] - interp1[k]
-        vec2_k1 = interp2[k + 1] - interp2[k]
-        
-        mag1_k1 = np.linalg.norm(vec1_k1)
-        mag2_k1 = np.linalg.norm(vec2_k1)
-        
-        if mag1_k1 < 1e-10 or mag2_k1 < 1e-10:
-            continue
-        
-        vec1_k1_norm = vec1_k1 / mag1_k1
-        vec2_k1_norm = vec2_k1 / mag2_k1
-        
-        # Angle between T1 and T2 directions at k+1
-        dot_k1 = np.clip(np.dot(vec1_k1_norm, vec2_k1_norm), -1.0, 1.0)
-        angle_k1 = np.arccos(abs(dot_k1))
-        
-        # Check if directions are divergent at k+1
-        if angle_k1 > divergence_threshold_rad:
-            # Potential fork detected! Confirm with k+2
-            
-            # Direction at cylinder k+2
-            vec1_k2 = interp1[k + 2] - interp1[k + 1]
-            vec2_k2 = interp2[k + 2] - interp2[k + 1]
-            
-            mag1_k2 = np.linalg.norm(vec1_k2)
-            mag2_k2 = np.linalg.norm(vec2_k2)
-            
-            if mag1_k2 < 1e-10 or mag2_k2 < 1e-10:
-                continue
-            
-            vec1_k2_norm = vec1_k2 / mag1_k2
-            vec2_k2_norm = vec2_k2 / mag2_k2
-            
-            # Check consistency: T1 continues in its direction
-            dot_k1_k2_t1 = np.clip(np.dot(vec1_k1_norm, vec1_k2_norm), -1.0, 1.0)
-            angle_k1_k2_t1 = np.arccos(abs(dot_k1_k2_t1))
-            
-            # Check consistency: T2 continues in its direction
-            dot_k1_k2_t2 = np.clip(np.dot(vec2_k1_norm, vec2_k2_norm), -1.0, 1.0)
-            angle_k1_k2_t2 = np.arccos(abs(dot_k1_k2_t2))
-            
-            # Check that k+2 maintains divergence
-            dot_k2 = np.clip(np.dot(vec1_k2_norm, vec2_k2_norm), -1.0, 1.0)
-            angle_k2 = np.arccos(abs(dot_k2))
-            
-            # Confirm: both trunks continue consistently AND remain divergent
-            t1_consistent = angle_k1_k2_t1 < confirmation_threshold_rad
-            t2_consistent = angle_k1_k2_t2 < confirmation_threshold_rad
-            still_divergent = angle_k2 > divergence_threshold_rad
-            
-            if t1_consistent and t2_consistent and still_divergent:
-                # Fork confirmed! Return k as cutoff point
-                return k
-    
-    return -1
-
-
-# ============================================================================
 # DIVERGENCE DETECTION
 # ============================================================================
 
 def find_trunk_divergence(qsm1: Dict, qsm2: Dict,
-                          trajectory_threshold_deg: float = 30.0,
-                          n_consecutive: int = 3,
-                          cumulative_threshold_deg: float = 30.0,
-                          noise_tolerance: int = 2,
                           verbose_debug: bool = False) -> Dict:
     """
     Find the height up to which two trunks (T1 and T2 QSMs of the same tree)
@@ -412,20 +270,24 @@ def find_trunk_divergence(qsm1: Dict, qsm2: Dict,
     heights over the height range they share (from the higher of the two
     trunk bases to the lower of the two trunk tops).
 
-    Divergence is found in two tiers:
-      1. detect_spatial_angle_divergence: the trunk directions differ by more
-         than 25 degrees, or (above the lowest first-order branch) the trunk
-         centres are more than 0.5 m apart.
-      2. If tier 1 finds nothing, detect_fork_divergence: a sharp fork
-         (directions > 60 degrees apart, confirmed at the next step).
+    Divergence is found by detect_spatial_angle_divergence: the first grid
+    point where the trunk directions differ by more than 25 degrees, or
+    (more than 0.2 m above the lowest first-order branch) the trunk centres
+    are more than 0.5 m apart.
+
+    (An earlier version also ran a "fork" check when this found nothing,
+    looking for directions more than 60 degrees apart at two consecutive
+    steps. It was removed because it could never fire: every segment it
+    needed had already passed the 25-degree check.)
 
     Both trunks are then cut at the SAME height (the divergence height): for
     each trunk the cut is placed at the cylinder boundary nearest to it, so
-    the two cuts differ by at most about half a cylinder length.
+    each cut is within about half a cylinder length of the divergence height
+    and the two cuts differ by up to about one cylinder length.
 
-    trajectory_threshold_deg, n_consecutive, cumulative_threshold_deg and
-    noise_tolerance are accepted for compatibility with the command-line
-    scripts but are NOT used (an earlier trajectory-based method used them).
+    Args:
+        qsm1, qsm2: QSM dicts from load_qsm_with_derived.
+        verbose_debug: Print the grid index where divergence was found.
 
     Returns:
         Dict with:
@@ -471,14 +333,10 @@ def find_trunk_divergence(qsm1: Dict, qsm2: Dict,
     interp1 = _interp_at_heights(pts1, z1, z_grid)
     interp2 = _interp_at_heights(pts2, z2, z_grid)
 
-    # Tier 1: spatial + angle congruence; Tier 2: sharp fork
+    # Spatial + angle congruence check (-1 = the trunks agree throughout)
     cutoff_grid_idx = detect_spatial_angle_divergence(interp1, interp2, qsm1, qsm2,
                                                       spatial_distance_threshold_m=0.5,
                                                       direction_angle_threshold_deg=25.0)
-    if cutoff_grid_idx < 0:
-        cutoff_grid_idx = detect_fork_divergence(interp1, interp2,
-                                                 direction_divergence_threshold_deg=60.0,
-                                                 confirmation_threshold_deg=45.0)
     if verbose_debug:
         print(f"  Divergence grid index: {cutoff_grid_idx} of {n_compare}")
 
@@ -839,27 +697,16 @@ def upgrade_orders_above_cutoff(qsm: Dict,
 # TRUNK MATCHING  (prefer highest agreement height)
 # ============================================================================
 
-def match_qsm_trunks(qsms_t1: List[Dict], qsms_t2: List[Dict],
-                     trajectory_threshold_deg: float = 30.0,
-                     n_consecutive: int = 3,
-                     cumulative_threshold_deg: float = 30.0,
-                     noise_tolerance: int = 2) -> Dict:
+def match_qsm_trunks(qsms_t1: List[Dict], qsms_t2: List[Dict]) -> Dict:
     """
-    Find the best T1↔T2 pair — the one whose trunks agree to the
-    greatest height based on trajectory direction alignment.
+    Find the best T1↔T2 pair: the one whose trunks agree to the greatest
+    height (agreement_height from find_trunk_divergence). Every pair is
+    tried; the best pair is always kept, however low its agreement (there
+    is no minimum threshold). On a tie the first pair found wins.
 
     Args:
         qsms_t1: List of QSM dicts from timepoint 1.
         qsms_t2: List of QSM dicts from timepoint 2.
-        trajectory_threshold_deg: Max angle (degrees) between trunk trajectory
-            vectors (growth direction). E.g., 30° means trunks must grow in
-            similar directions. Default: 30° (strict directional alignment).
-        n_consecutive: Consecutive heights with trajectory mismatch needed
-            to declare divergence. Default: 3.
-        cumulative_threshold_deg: Total accumulated angle divergence (degrees)
-            to detect gradual divergences. Default: 45°.
-        noise_tolerance: Number of isolated trajectory failures to allow before
-            requiring consecutive failures. Default: 1 (allows single noisy cylinders).
 
     Returns:
         Dict with:
@@ -872,14 +719,10 @@ def match_qsm_trunks(qsms_t1: List[Dict], qsms_t2: List[Dict],
     n2 = len(qsms_t2)
 
     print(f"\n{'='*70}")
-    print(f"TRUNK MATCHING  (trajectory direction method)")
+    print(f"TRUNK MATCHING  (same-height comparison)")
     print(f"{'='*70}")
     print(f"Timepoint 1: {n1} QSMs")
     print(f"Timepoint 2: {n2} QSMs")
-    print(f"Trajectory threshold: {trajectory_threshold_deg}°")
-    print(f"Cumulative threshold:  {cumulative_threshold_deg}°")
-    print(f"N consecutive fails:  {n_consecutive}")
-    print(f"Noise tolerance:      {noise_tolerance} isolated failure(s)")
 
     all_results = []
     best_height = -1.0
@@ -889,13 +732,7 @@ def match_qsm_trunks(qsms_t1: List[Dict], qsms_t2: List[Dict],
     for i in range(n1):
         for j in range(n2):
             try:
-                div = find_trunk_divergence(
-                    qsms_t1[i], qsms_t2[j],
-                    trajectory_threshold_deg=trajectory_threshold_deg,
-                    n_consecutive=n_consecutive,
-                    cumulative_threshold_deg=cumulative_threshold_deg,
-                    noise_tolerance=noise_tolerance,
-                )
+                div = find_trunk_divergence(qsms_t1[i], qsms_t2[j])
                 ah = div['agreement_height']
                 all_results.append((i, j, ah, div))
 
@@ -937,7 +774,11 @@ def load_qsm_directory(directory: str, tree_id: Optional[str] = None,
                        year_filter: Optional[str] = None
                        ) -> Tuple[List[Dict], List[str], List[str]]:
     """
-    Load all QSM .mat files from a directory.
+    Load the QSM .mat files in a directory for one timepoint (and tree).
+
+    Files are selected by the year parse_filename() reads from the name:
+    year_filter='2022' keeps only files with year '2022'; year_filter=None
+    keeps only files with NO year in the name (the 2016 files).
     """
     dir_path = Path(directory)
     mat_files = sorted(dir_path.glob('*.mat'))
@@ -981,7 +822,9 @@ def save_matched_qsms(qsm_t1_modified: Dict, qsm_t2_modified: Dict,
                       filepath_t1: str, filepath_t2: str,
                       output_dir: str, tree_id: str):
     """
-    Save the best-matched, order-upgraded QSM pair.
+    Save the best-matched, order-upgraded QSM pair. The .mat files are
+    written by qsm_loader.save_treeqsm (compressed) and named
+    <original stem>_trunk_matched.mat.
 
     Structure:
         OUTPUT_DIR/
@@ -1047,18 +890,15 @@ def process_tree_matching(tree_id: str,
                          t2_dir: str = None,
                          year_t1: str = None,
                          year_t2: str = None,
-                         output_dir: str = None,
-                         trajectory_threshold_deg: float = 30.0,
-                         n_consecutive: int = 3,
-                         cumulative_threshold_deg: float = 30.0,
-                         noise_tolerance: int = 2) -> Dict:
+                         output_dir: str = None) -> Dict:
     """
     Complete pipeline for a single tree:
         1. Load T1 and T2 QSM iterations.
-        2. Find the pair with the highest trunk agreement height based on
-           trajectory direction alignment.
+        2. Find the pair whose trunks agree to the greatest height
+           (match_qsm_trunks).
         3. Upgrade orders above the divergence point.
-        4. Save modified .mat files.
+        4. Save modified .mat files to best_matches_master/ and
+           tree_{id}/metadata.txt (save_matched_qsms).
 
     Args:
         tree_id: Tree identifier (string).
@@ -1066,17 +906,11 @@ def process_tree_matching(tree_id: str,
                  Either qsm_dir OR (t1_dir, t2_dir) must be provided.
         t1_dir: Directory containing T1 .mat files (alternative to qsm_dir).
         t2_dir: Directory containing T2 .mat files (alternative to qsm_dir).
-        year_t1: Year string for timepoint 1 (or None).
-        year_t2: Year string for timepoint 2.
+        year_t1: Year for timepoint 1 as parsed from the filename, or None to
+                 select files with NO year in the name (the 2016 files).
+        year_t2: Year for timepoint 2 (e.g. '2022'); None also selects files
+                 with no year in the name.
         output_dir: Output directory for results.
-        trajectory_threshold_deg: Max angle (degrees) between trunk trajectory
-            vectors (growth direction). Default: 30°.
-        n_consecutive: Consecutive trajectory mismatches to confirm divergence.
-            Default: 3.
-        cumulative_threshold_deg: Total accumulated angle divergence (degrees)
-            to detect gradual divergences. Default: 45°.
-        noise_tolerance: Number of isolated trajectory failures to allow before
-            requiring consecutive failures. Default: 2.
 
     Returns:
         match_result dict from match_qsm_trunks, augmented with
@@ -1122,13 +956,7 @@ def process_tree_matching(tree_id: str,
         raise ValueError(f"No {year_t2} QSMs found for tree_id='{tree_id}'")
 
     # ---- Match (pick pair with highest agreement height) ----
-    match_result = match_qsm_trunks(
-        qsms_t1, qsms_t2,
-        trajectory_threshold_deg=trajectory_threshold_deg,
-        n_consecutive=n_consecutive,
-        cumulative_threshold_deg=cumulative_threshold_deg,
-        noise_tolerance=noise_tolerance,
-    )
+    match_result = match_qsm_trunks(qsms_t1, qsms_t2)
 
     best_i = match_result['best_idx_t1']
     best_j = match_result['best_idx_t2']

@@ -1,18 +1,26 @@
 #!/usr/bin/env python3
 """
-Analyze rejected large branches in matching results.
+Summarise large lost and gained branches in branch-matching results.
 
-Post-processing script to identify patterns in why large first/second-order branches
-fail to match while other branches do match. Looks for cases where:
-- Branch A (tree T1) should match something in T2 but doesn't
-- Yet a similar branch B in T1 DID match
-- And A's likely true partner exists in T2 but is marked as gained/lost
+Post-processing script, run on the per-tree *_fo_matching_results.json files
+written by run_matching_pipeline.py. For each tree it writes a markdown
+report ({tree_id}_analysis.md, next to the JSON) with:
+- counts of matched pairs and lost / gained branches
+- volume statistics (litres) of large lost branches vs matched T1 branches,
+  and tables of the largest lost, gained and matched branches
+- mean / median / extreme match cost and confidence
+- the current matcher thresholds and a checklist for manual review
 
-Generates a detailed markdown report with:
-- Summary statistics of rejected branches
-- Characteristics of "successful" vs "rejected" matches
-- Cost and confidence analysis
-- Recommendations for threshold adjustments
+It only lists and summarises; it does not look for a lost branch's likely
+partner in T2 (that is left to manual review).
+
+Limitations:
+- Volumes are TreeQSM BVol, in LITRES (the JSON key 'volume_m3' keeps its
+  old name). "Large" means volume > LARGE_BRANCH_MIN_L (10 L).
+- The JSON 'metrics_t1' / 'metrics_t2' lists hold FIRST-ORDER branches only.
+  Lost/gained/matched branches of order 2-3 therefore have no volume here
+  (treated as 0): they never appear as "large", and matched ones count as
+  0 L in the matched-volume statistics.
 """
 
 import json
@@ -24,6 +32,11 @@ import numpy as np
 # Add imports for QSM handling
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from qsm_loader import load_treeqsm
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from branch_matching_v5 import DEFAULT_CONFIDENCE_THRESHOLD, DEFAULT_MAX_COST_THRESHOLD
+
+# Lost/gained branches above this volume (litres) are reported as "large"
+LARGE_BRANCH_MIN_L = 10.0
 
 
 def analyze_tree_pair_json_only(json_path, output_md_path):
@@ -59,20 +72,20 @@ def analyze_tree_pair_json_only(json_path, output_md_path):
     lost_branches = results.get('lost_branches', [])
     gained_branches = results.get('gained_branches', [])
     
-    # Filter to large branches (volume > 0.01 m³)
-    # Note: without BOrd info, we can't filter by order, so use volume as proxy for "large"
+    # Filter to large branches (volume > LARGE_BRANCH_MIN_L litres). Only
+    # first-order branches have metrics in the JSON; others get volume 0.
     large_lost = []
     for bid in lost_branches:
         metrics = metrics_t1.get(bid, {})
         vol = metrics.get('volume_m3', 0)
-        if vol > 0.01:
+        if vol > LARGE_BRANCH_MIN_L:
             large_lost.append((bid, vol, metrics))
     
     large_gained = []
     for bid in gained_branches:
         metrics = metrics_t2.get(bid, {})
         vol = metrics.get('volume_m3', 0)
-        if vol > 0.01:
+        if vol > LARGE_BRANCH_MIN_L:
             large_gained.append((bid, vol, metrics))
     
     # Get matched branches for comparison
@@ -94,30 +107,30 @@ def analyze_tree_pair_json_only(json_path, output_md_path):
     report.append(f"- **Total matched pairs**: {len(results.get('matches', []))}\n")
     report.append(f"- **Total lost branches**: {len(lost_branches)}\n")
     report.append(f"- **Total gained branches**: {len(gained_branches)}\n")
-    report.append(f"- **Large lost branches (volume > 0.01m³)**: {len(large_lost)}\n")
-    report.append(f"- **Large gained branches (volume > 0.01m³)**: {len(large_gained)}\n\n")
+    report.append(f"- **Large lost branches (volume > {LARGE_BRANCH_MIN_L:g} L)**: {len(large_lost)}\n")
+    report.append(f"- **Large gained branches (volume > {LARGE_BRANCH_MIN_L:g} L)**: {len(large_gained)}\n\n")
     
     # Volume statistics
     if large_lost_vols:
-        report.append(f"### Lost Branch Volumes\n\n")
-        report.append(f"- Mean: {np.mean(large_lost_vols):.4f} m³\n")
-        report.append(f"- Median: {np.median(large_lost_vols):.4f} m³\n")
-        report.append(f"- Max: {np.max(large_lost_vols):.4f} m³\n")
-        report.append(f"- Min: {np.min(large_lost_vols):.4f} m³\n")
-        report.append(f"- Std Dev: {np.std(large_lost_vols):.4f} m³\n\n")
+        report.append(f"### Large Lost Branch Volumes\n\n")
+        report.append(f"- Mean: {np.mean(large_lost_vols):.4f} L\n")
+        report.append(f"- Median: {np.median(large_lost_vols):.4f} L\n")
+        report.append(f"- Max: {np.max(large_lost_vols):.4f} L\n")
+        report.append(f"- Min: {np.min(large_lost_vols):.4f} L\n")
+        report.append(f"- Std Dev: {np.std(large_lost_vols):.4f} L\n\n")
     
     if matched_vols_t1:
         report.append(f"### Matched Branch Volumes (T1)\n\n")
-        report.append(f"- Mean: {np.mean(matched_vols_t1):.4f} m³\n")
-        report.append(f"- Median: {np.median(matched_vols_t1):.4f} m³\n")
-        report.append(f"- Max: {np.max(matched_vols_t1):.4f} m³\n")
-        report.append(f"- Min: {np.min(matched_vols_t1):.4f} m³\n")
-        report.append(f"- Std Dev: {np.std(matched_vols_t1):.4f} m³\n\n")
+        report.append(f"- Mean: {np.mean(matched_vols_t1):.4f} L\n")
+        report.append(f"- Median: {np.median(matched_vols_t1):.4f} L\n")
+        report.append(f"- Max: {np.max(matched_vols_t1):.4f} L\n")
+        report.append(f"- Min: {np.min(matched_vols_t1):.4f} L\n")
+        report.append(f"- Std Dev: {np.std(matched_vols_t1):.4f} L\n\n")
     
     # Detailed listings
     if large_lost:
         report.append(f"## Large Lost Branches (T1)\n\n")
-        report.append("| Branch ID | Volume (m³) | Height (m) |\n")
+        report.append("| Branch ID | Volume (L) | Height (m) |\n")
         report.append("|-----------|------------|----------|\n")
         for bid, vol, metrics in sorted(large_lost, key=lambda x: x[1], reverse=True)[:25]:
             height = metrics.get('height_m', 0)
@@ -126,7 +139,7 @@ def analyze_tree_pair_json_only(json_path, output_md_path):
     
     if large_gained:
         report.append(f"## Large Gained Branches (T2)\n\n")
-        report.append("| Branch ID | Volume (m³) | Height (m) |\n")
+        report.append("| Branch ID | Volume (L) | Height (m) |\n")
         report.append("|-----------|------------|----------|\n")
         for bid, vol, metrics in sorted(large_gained, key=lambda x: x[1], reverse=True)[:25]:
             height = metrics.get('height_m', 0)
@@ -136,7 +149,7 @@ def analyze_tree_pair_json_only(json_path, output_md_path):
     # Matched branches for comparison
     if matched_branches_t1:
         report.append(f"## Sample Matched Branches (T1)\n\n")
-        report.append("| Branch ID | Volume (m³) |\n")
+        report.append("| Branch ID | Volume (L) |\n")
         report.append("|-----------|----------|\n")
         for bid, vol, metrics in sorted(matched_branches_t1, key=lambda x: x[1], reverse=True)[:20]:
             report.append(f"| {bid} | {vol:.4f} |\n")
@@ -151,8 +164,8 @@ def analyze_tree_pair_json_only(json_path, output_md_path):
         ratio = avg_lost_vol / avg_matched_vol if avg_matched_vol > 0 else 0
         
         report.append(f"### Lost vs Matched Volume Comparison\n\n")
-        report.append(f"- Average lost branch volume: {avg_lost_vol:.4f} m³\n")
-        report.append(f"- Average matched branch volume: {avg_matched_vol:.4f} m³\n")
+        report.append(f"- Average large lost branch volume: {avg_lost_vol:.4f} L\n")
+        report.append(f"- Average matched T1 branch volume (first-order metrics only; others 0): {avg_matched_vol:.4f} L\n")
         report.append(f"- Ratio (lost/matched): {ratio:.2f}x\n\n")
         
         if ratio > 1.0:
@@ -183,9 +196,12 @@ def analyze_tree_pair_json_only(json_path, output_md_path):
     report.append(f"## Recommendations\n\n")
     
     if large_lost:
-        report.append(f"1. **Confidence threshold**: Current 0.45 may be too high. Consider testing 0.40-0.42.\n")
-        report.append(f"2. **Cost threshold**: Current 2.5-3.0 may be rejecting valid matches. Test 3.5-4.0.\n")
-        report.append(f"3. **Volume weighting**: Large branches (>0.05m³) may need special handling.\n")
+        report.append(f"1. **Confidence threshold**: matcher default is {DEFAULT_CONFIDENCE_THRESHOLD}. "
+                      f"Check whether large lost branches were rejected on confidence.\n")
+        report.append(f"2. **Cost threshold**: matcher default is {DEFAULT_MAX_COST_THRESHOLD} "
+                      f"({DEFAULT_MAX_COST_THRESHOLD - 1.0} for branches under 10 L). "
+                      f"Check whether large lost branches were rejected on cost.\n")
+        report.append(f"3. **Volume weighting**: Large branches (> 50 L) may need special handling.\n")
         report.append(f"4. **Manual review**: Sample {min(10, len(large_lost))} lost branches and check T2 for potential partners marked as gained.\n\n")
     
     report.append(f"## Next Steps\n\n")
@@ -217,11 +233,11 @@ def main():
     Usage:
         python3 analyze_rejected_branches.py <results_directory>
     """
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
         print("Usage: python3 analyze_rejected_branches.py <results_directory>")
         print("\nExample:")
         print("  python3 analyze_rejected_branches.py /path/to/trunk_match_output/best_matches_master/branch_match_results")
-        sys.exit(1)
+        sys.exit(0 if len(sys.argv) >= 2 else 1)
     
     results_dir = Path(sys.argv[1])
     
@@ -243,7 +259,7 @@ def main():
     for json_path in sorted(json_files):
         # Extract tree ID from path
         subdir_name = json_path.parent.name
-        # e.g., "wytham_118_2022_None"
+        # e.g., "wytham_118_None_2022" (T1 year None = 2016 file without a year)
         parts = subdir_name.split('_')
         if len(parts) >= 2:
             tree_id = parts[1]
